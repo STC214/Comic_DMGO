@@ -1047,27 +1047,60 @@ func (ui *fyneUI) showTaskCardMenu(task *Task, pos fyne.Position) {
 	if ui == nil || ui.window == nil || task == nil {
 		return
 	}
-	openDir := fyne.NewMenuItem("\u6253\u5f00\u76ee\u5f55", func() { ui.openTaskDirectory(task) })
+	showBoundedTaskMenu(ui.taskCardMenu(task), ui.window.Canvas(), pos)
+}
+
+func (ui *fyneUI) taskCardMenu(task *Task) *fyne.Menu {
+	tasks := []*Task{task}
+	if ui.taskSelected(task.ID) {
+		// Walk the snapshot once; looking up each ID for every action made
+		// opening the menu quadratic. Keep the same order as the task list.
+		tasks = make([]*Task, 0, len(ui.selectedTaskIDs))
+		for _, candidate := range ui.snapshot.Tasks {
+			if candidate != nil && ui.taskSelected(candidate.ID) {
+				tasks = append(tasks, candidate)
+			}
+		}
+		if len(tasks) == 0 {
+			tasks = []*Task{task}
+		}
+	}
+	multi := len(tasks) > 1
+	actionItem := func(label, action string) *fyne.MenuItem {
+		targets := make([]int, 0, len(tasks))
+		for _, candidate := range tasks {
+			if canTaskAction(candidate, action) {
+				targets = append(targets, candidate.ID)
+			}
+		}
+		if multi && len(targets) > 0 {
+			label = fmt.Sprintf("%s (%d)", label, len(targets))
+		}
+		item := fyne.NewMenuItem(label, func() {
+			if len(targets) == 0 {
+				return
+			}
+			if !multi {
+				go ui.runTaskAction(targets[0], action)
+				return
+			}
+			ui.runTaskActionBatch(targets, action)
+		})
+		item.Disabled = len(targets) == 0
+		return item
+	}
+	openLabel, detailsLabel := "\u6253\u5f00\u76ee\u5f55", "\u8be6\u60c5"
+	if multi {
+		openLabel += "\uff08\u5f53\u524d\u4efb\u52a1\uff09"
+		detailsLabel += "\uff08\u5f53\u524d\u4efb\u52a1\uff09"
+	}
+	openDir := fyne.NewMenuItem(openLabel, func() { ui.openTaskDirectory(task) })
 	openDir.Disabled = task.State != TaskDone || strings.TrimSpace(task.OutputDir) == ""
-	details := fyne.NewMenuItem("\u8be6\u60c5", func() { ui.showTaskDetails(task) })
-	menu := fyne.NewMenu(fmt.Sprintf("\u4efb\u52a1 #%d", task.ID), fyne.NewMenuItem("\u6682\u505c", func() { go ui.runTaskAction(task.ID, "pause") }), fyne.NewMenuItem("\u7ee7\u7eed", func() { go ui.runTaskAction(task.ID, "resume") }), fyne.NewMenuItem("\u91cd\u8bd5", func() { go ui.runTaskAction(task.ID, "retry") }), fyne.NewMenuItem("\u53d6\u6d88", func() { go ui.runTaskAction(task.ID, "cancel") }), fyne.NewMenuItemSeparator(), openDir, details, fyne.NewMenuItemSeparator(), fyne.NewMenuItem("\u5220\u9664", func() { go ui.runTaskAction(task.ID, "delete") }))
-	if !canTaskAction(task, "pause") {
-		menu.Items[0].Disabled = true
-	}
-	if !canTaskAction(task, "resume") {
-		menu.Items[1].Disabled = true
-	}
-	if len(menu.Items) > 2 {
-		menu.Items[2].Disabled = !canTaskAction(task, "retry")
-	}
-	if len(menu.Items) > 3 {
-		menu.Items[3].Disabled = !canTaskAction(task, "cancel")
-	}
-	if len(menu.Items) > 0 {
-		menu.Items[len(menu.Items)-1].Disabled = !canTaskAction(task, "delete")
-	}
-	popup := widget.NewPopUpMenu(menu, ui.window.Canvas())
-	popup.ShowAtPosition(pos)
+	details := fyne.NewMenuItem(detailsLabel, func() { ui.showTaskDetails(task) })
+	return fyne.NewMenu(fmt.Sprintf("\u4efb\u52a1 #%d", task.ID),
+		actionItem("\u6682\u505c", "pause"), actionItem("\u7ee7\u7eed", "resume"),
+		actionItem("\u91cd\u8bd5", "retry"), actionItem("\u53d6\u6d88", "cancel"),
+		fyne.NewMenuItemSeparator(), openDir, details, fyne.NewMenuItemSeparator(), actionItem("\u5220\u9664", "delete"))
 }
 func (ui *fyneUI) runTaskAction(id int, action string) {
 	if ui == nil || ui.manager == nil {
@@ -1135,9 +1168,9 @@ func (ui *fyneUI) showTaskDetails(task *Task) {
 	entry.Disable()
 	entry.Wrapping = fyne.TextWrapWord
 	scroll := container.NewScroll(entry)
-	scroll.SetMinSize(fyne.NewSize(760, 540))
 	dlg := dialog.NewCustom(fmt.Sprintf("\u4efb\u52a1 #%d \u8be6\u60c5", task.ID), "\u5173\u95ed", scroll, ui.window)
-	dlg.Resize(fyne.NewSize(820, 620))
+	_, area := ui.window.Canvas().InteractiveArea()
+	dlg.Resize(fyne.NewSize(820, 620).Min(area))
 	dlg.Show()
 	metaPath := filepath.Join(strings.TrimSpace(task.OutputDir), "meta.json")
 	go func() {
@@ -2154,6 +2187,13 @@ func (ui *fyneUI) runSelectedActionMulti(action string) {
 	ids := ui.selectedTaskIDsList()
 	if len(ids) == 0 {
 		ui.setStatus("鏈€夋嫨浠诲姟")
+		return
+	}
+	ui.runTaskActionBatch(ids, action)
+}
+
+func (ui *fyneUI) runTaskActionBatch(ids []int, action string) {
+	if ui.manager == nil {
 		return
 	}
 	ui.setStatus(fmt.Sprintf("%s 鎵ц涓?..", actionName(action)))

@@ -272,6 +272,11 @@ func startCaptionSmoke(t *testing.T, binary string) (windows.ProcessInformation,
 
 func startCaptionSmokeWithPlacement(t *testing.T, binary string, placement persistedWindowPlacement) (windows.ProcessInformation, string, func()) {
 	t.Helper()
+	return startCaptionSmokeWithUIState(t, binary, persistedUIState{Window: placement})
+}
+
+func startCaptionSmokeWithUIState(t *testing.T, binary string, uiState persistedUIState) (windows.ProcessInformation, string, func()) {
+	t.Helper()
 	root := t.TempDir()
 	for _, folder := range []string{"runtime", "workers"} {
 		if err := os.Mkdir(filepath.Join(root, folder), 0755); err != nil {
@@ -280,7 +285,7 @@ func startCaptionSmokeWithPlacement(t *testing.T, binary string, placement persi
 	}
 	// Completed synthetic tasks populate the real task-card list without
 	// loading the user's library or starting downloads.
-	fixture := persistedAppState{Version: persistedAppStateVersion, Concurrency: 1, NextTaskID: 9, UI: persistedUIState{Window: placement}}
+	fixture := persistedAppState{Version: persistedAppStateVersion, Concurrency: 1, NextTaskID: 9, UI: uiState}
 	for i := 1; i <= 8; i++ {
 		fixture.Tasks = append(fixture.Tasks, &Task{
 			ID: i, URL: fmt.Sprintf("https://example.invalid/resize-fixture/%d", i),
