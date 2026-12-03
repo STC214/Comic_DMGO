@@ -83,6 +83,7 @@ type AdblockStatus struct {
 	Date         string `json:"date"`
 	UpdatedAt    string `json:"updatedAt"`
 	PatternCount int    `json:"patternCount"`
+	IgnoredCount int    `json:"ignoredCount"`
 	CacheExists  bool   `json:"cacheExists"`
 	CacheMTime   string `json:"cacheMtime"`
 	CacheFile    string `json:"cacheFile"`
@@ -185,6 +186,8 @@ type Manager struct {
 	nextID        int
 	concurrency   int
 	running       int
+	runningIDs    map[int]bool
+	stopping      bool
 	tasks         map[int]*Task
 	order         []int
 	queue         chan int
@@ -202,6 +205,7 @@ func NewManager() *Manager {
 		queue:         make(chan int, 256),
 		pending:       make([]int, 0, 32),
 		activeWorkers: make(map[int]activeTaskWorker),
+		runningIDs:    make(map[int]bool),
 		stopped:       make(chan struct{}),
 		wake:          make(chan struct{}, 1),
 	}
@@ -570,12 +574,14 @@ func cleanImportedHistoryText(text string) string {
 
 func (m *Manager) CloseActiveWorkers() {
 	m.mu.Lock()
+	m.stopping = true
 	daemons := make([]activeTaskWorker, 0, len(m.activeWorkers))
 	for _, daemon := range m.activeWorkers {
 		daemons = append(daemons, daemon)
 	}
 	m.activeWorkers = make(map[int]activeTaskWorker)
 	m.mu.Unlock()
+	m.signalScheduler()
 	for _, daemon := range daemons {
 		if daemon != nil {
 			daemon.Close()
@@ -583,13 +589,20 @@ func (m *Manager) CloseActiveWorkers() {
 	}
 }
 
-func (m *Manager) registerActiveWorker(id int, daemon activeTaskWorker) {
+func (m *Manager) registerActiveWorker(id int, daemon activeTaskWorker) bool {
 	if daemon == nil {
-		return
+		return false
 	}
 	m.mu.Lock()
+	task := m.tasks[id]
+	if m.stopping || task == nil || (task.State != TaskRunning && task.State != TaskWaitingVerification) {
+		m.mu.Unlock()
+		daemon.Close()
+		return false
+	}
 	m.activeWorkers[id] = daemon
 	m.mu.Unlock()
+	return true
 }
 
 func (m *Manager) unregisterActiveWorker(id int, daemon activeTaskWorker) {
@@ -638,68 +651,6 @@ func (m *Manager) Snapshot() AppState {
 	}
 }
 
-func loadAdblockStatus() AdblockStatus {
-	cacheDir := resourcePath("runtime", "adblock")
-	statePath := filepath.Join(cacheDir, "state.json")
-	cachePath := filepath.Join(cacheDir, "AWAvenue-Ads-Rule.txt")
-
-	status := AdblockStatus{
-		Source:    "AWAvenue-Ads-Rule",
-		URL:       "https://raw.githubusercontent.com/TG-Twilight/AWAvenue-Ads-Rule/main/AWAvenue-Ads-Rule.txt",
-		CacheFile: cachePath,
-	}
-
-	if data, err := os.ReadFile(statePath); err == nil {
-		var payload struct {
-			Source       string `json:"source"`
-			URL          string `json:"url"`
-			Date         string `json:"date"`
-			UpdatedAt    string `json:"updated_at"`
-			PatternCount int    `json:"pattern_count"`
-			CacheFile    string `json:"cache_file"`
-		}
-		if json.Unmarshal(data, &payload) == nil {
-			if payload.Source != "" {
-				status.Source = payload.Source
-			}
-			if payload.URL != "" {
-				status.URL = payload.URL
-			}
-			status.Date = payload.Date
-			status.UpdatedAt = payload.UpdatedAt
-			status.PatternCount = payload.PatternCount
-			if payload.CacheFile != "" {
-				status.CacheFile = payload.CacheFile
-			}
-		}
-	}
-
-	if info, err := os.Stat(cachePath); err == nil {
-		status.CacheExists = true
-		status.PatternCount = max(status.PatternCount, countRulesInFile(cachePath))
-		status.CacheMTime = info.ModTime().Format(time.RFC3339)
-	}
-
-	status.Ready = status.PatternCount > 0 || status.CacheExists
-	return status
-}
-
-func countRulesInFile(path string) int {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return 0
-	}
-	count := 0
-	for _, line := range strings.Split(string(data), "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "!") || strings.HasPrefix(line, "[") || strings.HasPrefix(line, "@@") {
-			continue
-		}
-		count++
-	}
-	return count
-}
-
 func max(a, b int) int {
 	if a > b {
 		return a
@@ -710,11 +661,15 @@ func max(a, b int) int {
 func (m *Manager) workerLoop() {
 	for {
 		m.mu.Lock()
-		canStart := len(m.pending) > 0 && m.running < m.concurrency
+		if m.stopping {
+			m.mu.Unlock()
+			return
+		}
 		var id int
-		if canStart {
-			id = m.pending[0]
-			m.pending = m.pending[1:]
+		if m.running < m.concurrency {
+			id = m.claimTaskLocked()
+		}
+		if id != 0 {
 			m.running++
 			m.mu.Unlock()
 			go m.runTaskAsync(id)
@@ -736,9 +691,34 @@ func (m *Manager) workerLoop() {
 	}
 }
 
+// claimTaskLocked serializes attempts for the same task, including its profile
+// cleanup after Pause/Resume. Other queued tasks may still use free slots.
+func (m *Manager) claimTaskLocked() int {
+	for i := 0; i < len(m.pending); {
+		id := m.pending[i]
+		task := m.tasks[id]
+		if task != nil && task.State == TaskQueued && m.runningIDs[id] {
+			i++
+			continue
+		}
+		m.pending = append(m.pending[:i], m.pending[i+1:]...)
+		if task == nil || task.State != TaskQueued {
+			continue
+		}
+		if m.runningIDs == nil {
+			m.runningIDs = make(map[int]bool)
+		}
+		m.runningIDs[id] = true
+		task.State = TaskRunning
+		return id
+	}
+	return 0
+}
+
 func (m *Manager) runTaskAsync(id int) {
 	defer func() {
 		m.mu.Lock()
+		delete(m.runningIDs, id)
 		if m.running > 0 {
 			m.running--
 		}
@@ -854,6 +834,10 @@ func (m *Manager) setState(id int, state TaskState, percent float64, detail stri
 		return false
 	}
 	if task.State == TaskPaused {
+		m.mu.Unlock()
+		return false
+	}
+	if task.State == TaskQueued && m.runningIDs[id] {
 		m.mu.Unlock()
 		return false
 	}
@@ -1186,9 +1170,17 @@ func main() {
 	bootstrapTrace("after diagnostics")
 	rand.Seed(time.Now().UnixNano())
 
+	stateLock, err := lockAppStateDirectory(runtimeRootDir())
+	if err != nil {
+		log.Printf("state directory lock failed (another copy may be open): %v", err)
+		return
+	}
+	defer unlockAppStateDirectory(stateLock)
+
 	persistedState, err := loadPersistedAppState()
 	if err != nil {
 		log.Printf("state load failed: %v", err)
+		persistedStateReadOnly.Store(true)
 	}
 	if persistedState != nil {
 		setChromiumPath(strings.TrimSpace(persistedState.UI.ChromiumPath))
@@ -2403,60 +2395,6 @@ func pythonBinSupportsDrissionPage(bin string) bool {
 	cmd.Stdout = io.Discard
 	cmd.Stderr = io.Discard
 	return cmd.Run() == nil
-}
-
-func pythonBinSupportsAdblockRules(bin string) bool {
-	if bin == "" {
-		return false
-	}
-	if strings.HasSuffix(strings.ToLower(bin), ".exe") || filepath.IsAbs(bin) {
-		if _, err := os.Stat(bin); err != nil {
-			return false
-		}
-	}
-	adblockScript := resourcePath("adblock_rules.py")
-	code := fmt.Sprintf(`import os, sys
-sys.path.insert(0, r%q)
-import adblock_rules`, filepath.Dir(adblockScript))
-	cmd := exec.Command(bin, "-c", code)
-	cmd.SysProcAttr = hiddenSysProcAttr()
-	cmd.Stdout = io.Discard
-	cmd.Stderr = io.Discard
-	return cmd.Run() == nil
-}
-
-func updateAdblockRulesNow() error {
-	bins := pythonBinCandidates()
-	adblockScript := resourcePath("adblock_rules.py")
-	projectDir := filepath.Dir(adblockScript)
-	var lastErr error
-	for _, bin := range bins {
-		if !pythonBinSupportsAdblockRules(bin) {
-			continue
-		}
-		code := fmt.Sprintf(`import os, sys
-sys.path.insert(0, r%q)
-from adblock_rules import load_adblock_patterns, get_adblock_status
-patterns = load_adblock_patterns(True)
-status = get_adblock_status()
-print(len(patterns))
-print(status.get("updated_at", ""))
-print(status.get("cache_file", ""))`, projectDir)
-		cmd := exec.Command(bin, "-c", code)
-		cmd.SysProcAttr = hiddenSysProcAttr()
-		cmd.Dir = projectDir
-		out, err := cmd.CombinedOutput()
-		if err != nil {
-			lastErr = fmt.Errorf("%s: %w: %s", bin, err, strings.TrimSpace(string(out)))
-			continue
-		}
-		log.Printf("adblock manual refresh done: python=%s output=%s", bin, strings.TrimSpace(string(out)))
-		return nil
-	}
-	if lastErr == nil {
-		lastErr = errors.New("no python interpreter available for adblock refresh")
-	}
-	return lastErr
 }
 
 func hiddenSysProcAttr() *syscall.SysProcAttr {

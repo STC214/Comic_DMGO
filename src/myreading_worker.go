@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -105,11 +106,39 @@ type myreadingBrowser interface {
 	Close()
 }
 
+type myreadingAdblockBrowser interface {
+	installAdblock(context.Context, *adblockRules) error
+	pauseAdblock(bool)
+	adblockMatches() uint64
+}
+
+func attachMyreadingAdblock(ctx context.Context, browser myreadingBrowser, rules *adblockRules, paused bool) func() {
+	filter, ok := browser.(myreadingAdblockBrowser)
+	if rules == nil || !ok {
+		return func() {}
+	}
+	filter.pauseAdblock(paused)
+	if err := filter.installAdblock(ctx, rules); err != nil {
+		filter.pauseAdblock(true)
+		log.Printf("myreading adblock not installed: %v", err)
+		return func() {}
+	}
+	log.Printf("myreading adblock installed: rules=%d", len(rules.block))
+	return func() { log.Printf("myreading adblock blocked requests: %d", filter.adblockMatches()) }
+}
+
+func pauseMyreadingAdblock(browser myreadingBrowser, paused bool) {
+	if filter, ok := browser.(myreadingAdblockBrowser); ok {
+		filter.pauseAdblock(paused)
+	}
+}
+
 type goMyreadingControl struct {
 	once    sync.Once
 	cancel  context.CancelFunc
 	mu      sync.Mutex
 	browser myreadingBrowser
+	closed  bool
 }
 
 func (c *goMyreadingControl) Close() {
@@ -117,7 +146,14 @@ func (c *goMyreadingControl) Close() {
 		if c.cancel != nil {
 			c.cancel()
 		}
-		c.ReleaseBrowser()
+		c.mu.Lock()
+		c.closed = true
+		browser := c.browser
+		c.browser = nil
+		c.mu.Unlock()
+		if browser != nil {
+			browser.Close()
+		}
 	})
 }
 
@@ -131,10 +167,16 @@ func (c *goMyreadingControl) ReleaseBrowser() {
 	}
 }
 
-func (c *goMyreadingControl) SetBrowser(browser myreadingBrowser) {
+func (c *goMyreadingControl) SetBrowser(browser myreadingBrowser) bool {
 	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		browser.Close()
+		return false
+	}
 	c.browser = browser
 	c.mu.Unlock()
+	return true
 }
 
 type myreadingConfig struct {
@@ -175,6 +217,13 @@ func (m *Manager) runGoMyreadingTask(id int, task Task, adapter siteAdapter) {
 		return
 	}
 	cfg := loadMyreadingConfig()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(cfg.PageTimeout)*time.Duration(cfg.MaxPages)*time.Second)
+	control := &goMyreadingControl{cancel: cancel}
+	defer control.Close()
+	if !m.registerActiveWorker(id, control) {
+		return
+	}
+	defer m.unregisterActiveWorker(id, control)
 	browserPath := currentChromiumPath()
 	if strings.TrimSpace(browserPath) == "" {
 		m.setState(id, TaskError, .03, "chromium executable not configured")
@@ -187,8 +236,15 @@ func (m *Manager) runGoMyreadingTask(id int, task Task, adapter siteAdapter) {
 		m.setState(id, TaskError, .03, "profile: "+profileErr.Error())
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(cfg.PageTimeout*cfg.MaxPages)*time.Second)
-	defer cancel()
+	defer func() {
+		control.Close()
+		if cleanupErr := cleanupTaskBrowserProfiles(id, adapter.name); cleanupErr != nil {
+			log.Printf("myreading deferred task resource cleanup warning id=%d err=%v", id, cleanupErr)
+		}
+	}()
+	if ctx.Err() != nil {
+		return
+	}
 	// The source desktop implementation succeeds by opening an ordinary visible
 	// Chromium window first. Keep the UI's historical headless field for task
 	// compatibility, but run myreading in the real headed browser from launch.
@@ -196,10 +252,10 @@ func (m *Manager) runGoMyreadingTask(id int, task Task, adapter siteAdapter) {
 	log.Printf("myreading real-browser mode id=%d requestedHeadless=%v effectiveHeadless=%v browser=%s", id, task.Headless, browserHeadless, browserPath)
 	browser, err := createMyreadingBrowser(cfg.Engine, browserPath, profile, browserHeadless, cfg.Proxy)
 	if err != nil {
-		if cleanupErr := cleanupTaskBrowserProfiles(id, adapter.name); cleanupErr != nil {
-			log.Printf("myreading failed-start resource cleanup warning id=%d err=%v", id, cleanupErr)
-		}
 		m.setState(id, TaskError, .04, cfg.Engine+" start: "+err.Error())
+		return
+	}
+	if !control.SetBrowser(browser) || ctx.Err() != nil {
 		return
 	}
 	// Keep the real headed Chrome process (and therefore its verified rendering
@@ -208,17 +264,8 @@ func (m *Manager) runGoMyreadingTask(id int, task Task, adapter siteAdapter) {
 	if hideErr := browser.SetVisible(false); hideErr != nil {
 		log.Printf("myreading initial browser hide warning id=%d err=%v", id, hideErr)
 	}
-	control := &goMyreadingControl{cancel: cancel, browser: browser}
-	m.registerActiveWorker(id, control)
-	defer m.unregisterActiveWorker(id, control)
-	defer func() {
-		control.Close()
-		if cleanupErr := cleanupTaskBrowserProfiles(id, adapter.name); cleanupErr != nil {
-			log.Printf("myreading deferred task resource cleanup warning id=%d err=%v", id, cleanupErr)
-		} else {
-			log.Printf("myreading task resources released id=%d profile=%s", id, profile)
-		}
-	}()
+	rules := currentAdblockRules()
+	defer attachMyreadingAdblock(ctx, browser, rules, false)()
 
 	m.setState(id, TaskRunning, .08, "collecting reader pages with "+cfg.Engine)
 	seenPages, seenImages := map[string]bool{}, map[string]bool{}
@@ -244,6 +291,7 @@ func (m *Manager) runGoMyreadingTask(id int, task Task, adapter siteAdapter) {
 		}
 		snap.Verification = snap.Verification || isMyreadingVerificationSnapshot(snap)
 		if snap.Verification {
+			pauseMyreadingAdblock(browser, true)
 			if showErr := browser.SetVisible(true); showErr != nil {
 				log.Printf("myreading verification browser show warning id=%d err=%v", id, showErr)
 			}
@@ -259,7 +307,10 @@ func (m *Manager) runGoMyreadingTask(id int, task Task, adapter siteAdapter) {
 					m.setStateIfCurrent(id, TaskWaitingVerification, TaskError, .1, "visible browser: "+err.Error())
 					return
 				}
-				control.SetBrowser(browser)
+				if !control.SetBrowser(browser) || ctx.Err() != nil {
+					return
+				}
+				defer attachMyreadingAdblock(ctx, browser, rules, true)()
 				if snap, snapErr = browser.Snapshot(ctx, current); snapErr != nil {
 					if m.isStopped(id) {
 						return
@@ -309,6 +360,7 @@ func (m *Manager) runGoMyreadingTask(id int, task Task, adapter siteAdapter) {
 				return
 			}
 		}
+		pauseMyreadingAdblock(browser, false)
 		if title == "" {
 			title = strings.TrimSpace(snap.Title)
 			if title != "" {
@@ -343,12 +395,16 @@ func (m *Manager) runGoMyreadingTask(id int, task Task, adapter siteAdapter) {
 	if root == "" {
 		root = adapter.outputDir()
 	}
-	out := filepath.Join(root, sanitizePathComponent(title))
+	// Existing title-only directories are left intact. They do not prove
+	// ownership of their numbered files and are not resume candidates.
+	out := myreadingTaskOutputDir(root, title, task, images)
 	if err = os.MkdirAll(out, 0o755); err != nil {
 		m.setState(id, TaskError, .45, "output: "+err.Error())
 		return
 	}
 	m.setOutputDir(id, out)
+	// Explicit image downloads already selected by the reader bypass ad rules.
+	pauseMyreadingAdblock(browser, true)
 	cookies, _ := browser.Cookies(ctx)
 	speed := newDownloadSpeedTracker(time.Now())
 	var liveTransferred atomic.Int64
@@ -529,7 +585,61 @@ func sanitizePathComponent(s string) string {
 	return s
 }
 
+func myreadingTaskOutputDir(root, title string, task Task, images []string) string {
+	key := sha256.Sum256([]byte(strings.TrimSpace(task.URL)))
+	pages := sha256.New()
+	for _, imageURL := range images {
+		_, _ = io.WriteString(pages, imageURL)
+		_, _ = pages.Write([]byte{0})
+	}
+	return filepath.Join(root, fmt.Sprintf("comic-%d-%x-%x-%s", task.ID, key[:8], pages.Sum(nil)[:8], sanitizePathComponent(title)))
+}
+
+const maxMyreadingImageBytes = 80 << 20
+const maxComicImagePixels = 24_000_000
+
+type myreadingPageRecord struct {
+	Source [32]byte
+	Name   string
+}
+
+func pageRecordMatches(raw []byte, source [32]byte, index int) (string, bool) {
+	var record myreadingPageRecord
+	if len(raw) > 1024 || json.Unmarshal(raw, &record) != nil || record.Source != source {
+		return "", false
+	}
+	ext := filepath.Ext(record.Name)
+	if normalizedImageExtension(ext) == "" || record.Name != fmt.Sprintf("%04d%s", index+1, ext) {
+		return "", false
+	}
+	return record.Name, true
+}
+
+func storePageRecord(path string, source [32]byte, name string) error {
+	raw, err := json.Marshal(myreadingPageRecord{Source: source, Name: name})
+	if err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(filepath.Dir(path), ".page-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	_, err = f.Write(raw)
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), path)
+}
+
 func downloadMyreadingImages(ctx context.Context, browser myreadingBrowser, images []string, referer, out string, cookies []browserCookie, retries int, progress func(int, int, int64, int64), transferProgress func(int64)) (int, int64, error) {
+	recordDir := filepath.Join(out, ".comic-pages")
+	if err := os.MkdirAll(recordDir, 0755); err != nil {
+		return 0, 0, err
+	}
 	jar, _ := cookiejar.New(nil)
 	byHost := map[string][]*http.Cookie{}
 	for _, c := range cookies {
@@ -541,7 +651,10 @@ func downloadMyreadingImages(ctx context.Context, browser myreadingBrowser, imag
 		if c.Secure {
 			scheme = "https"
 		}
-		u, _ := url.Parse(scheme + "://" + domain)
+		u, err := url.Parse(scheme + "://" + domain)
+		if err != nil || u.Hostname() == "" {
+			continue
+		}
 		byHost[u.String()] = append(byHost[u.String()], &http.Cookie{Name: c.Name, Value: c.Value, Path: c.Path, Domain: c.Domain, Secure: c.Secure})
 	}
 	for raw, cs := range byHost {
@@ -565,38 +678,22 @@ func downloadMyreadingImages(ctx context.Context, browser myreadingBrowser, imag
 			return i, totalBytes, err
 		}
 		var last error
-		// Match the established downloader: a complete existing page is reusable,
-		// so a retry resumes at the first missing/corrupt image.
-		preferred := filepath.Join(out, fmt.Sprintf("%04d%s", i+1, imageExtension(raw, "")))
-		existingCandidates := []string{preferred}
-		entries, _ := os.ReadDir(out)
-		prefix := fmt.Sprintf("%04d.", i+1)
-		for _, entry := range entries {
-			if entry.IsDir() || !strings.HasPrefix(entry.Name(), prefix) || normalizedImageExtension(filepath.Ext(entry.Name())) == "" {
-				continue
-			}
-			candidate := filepath.Join(out, entry.Name())
-			if candidate != preferred {
-				existingCandidates = append(existingCandidates, candidate)
-			}
-		}
-		reused := false
-		for _, existing := range existingCandidates {
+		source := sha256.Sum256([]byte(referer + "\x00" + raw))
+		recordPath := filepath.Join(recordDir, fmt.Sprintf("%04d.json", i+1))
+		recordBytes, _ := os.ReadFile(recordPath)
+		if name, matches := pageRecordMatches(recordBytes, source, i); matches {
+			existing := filepath.Join(out, name)
 			info, statErr := os.Stat(existing)
-			if statErr != nil || !info.Mode().IsRegular() {
-				continue
-			}
-			if validationErr := validateDownloadedImage(existing, ""); validationErr == nil {
+			if statErr == nil && info.Mode().IsRegular() && validateDownloadedImage(existing, "") == nil {
 				totalBytes += info.Size()
 				progress(i+1, len(images), totalBytes, transferredBytes.Load())
 				log.Printf("myreading browser resource reused image=%d/%d bytes=%d", i+1, len(images), info.Size())
-				reused = true
-				break
+				continue
 			}
-			_ = os.Remove(existing)
 		}
-		if reused {
-			continue
+		// Invalidate old provenance before any replacement is published.
+		if err := os.Remove(recordPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return i, totalBytes, err
 		}
 		if browser != nil {
 			var browserTransferred atomic.Int64
@@ -607,6 +704,10 @@ func downloadMyreadingImages(ctx context.Context, browser myreadingBrowser, imag
 			if resourceErr == nil {
 				n, saveErr := saveMyreadingImageBytes(payload, contentType, raw, out, i)
 				if saveErr == nil {
+					name := fmt.Sprintf("%04d%s", i+1, imageExtension(raw, contentType))
+					if err := storePageRecord(recordPath, source, name); err != nil {
+						return i, totalBytes, err
+					}
 					totalBytes += n
 					if observed := browserTransferred.Load(); observed < n {
 						reportTransfer(n - observed)
@@ -620,7 +721,10 @@ func downloadMyreadingImages(ctx context.Context, browser myreadingBrowser, imag
 			log.Printf("myreading browser resource fallback image=%d/%d url=%s err=%v", i+1, len(images), raw, resourceErr)
 		}
 		for attempt := 1; attempt <= retries; attempt++ {
-			req, _ := http.NewRequestWithContext(ctx, http.MethodGet, raw, nil)
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, raw, nil)
+			if err != nil {
+				return i, totalBytes, err
+			}
 			req.Header.Set("Referer", referer)
 			req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/145 Safari/537.36")
 			resp, err := client.Do(req)
@@ -638,6 +742,11 @@ func downloadMyreadingImages(ctx context.Context, browser myreadingBrowser, imag
 				resp.Body.Close()
 				continue
 			}
+			if resp.ContentLength > maxMyreadingImageBytes {
+				resp.Body.Close()
+				last = fmt.Errorf("image %d exceeds download limit", i+1)
+				break
+			}
 			ext := imageExtension(raw, resp.Header.Get("Content-Type"))
 			name := fmt.Sprintf("%04d%s", i+1, ext)
 			tmp := filepath.Join(out, name+".part")
@@ -646,11 +755,14 @@ func downloadMyreadingImages(ctx context.Context, browser myreadingBrowser, imag
 				resp.Body.Close()
 				return i, totalBytes, ferr
 			}
-			n, cerr := io.Copy(&transferCountingWriter{writer: f, report: reportTransfer}, resp.Body)
+			n, cerr := io.Copy(&transferCountingWriter{writer: f, report: reportTransfer}, io.LimitReader(resp.Body, maxMyreadingImageBytes+1))
 			closeErr := f.Close()
 			resp.Body.Close()
 			if cerr == nil {
 				cerr = closeErr
+			}
+			if n > maxMyreadingImageBytes {
+				cerr = fmt.Errorf("image %d exceeds download limit", i+1)
 			}
 			if cerr != nil {
 				os.Remove(tmp)
@@ -664,6 +776,9 @@ func downloadMyreadingImages(ctx context.Context, browser myreadingBrowser, imag
 			}
 			if err = os.Rename(tmp, filepath.Join(out, name)); err != nil {
 				os.Remove(tmp)
+				return i, totalBytes, err
+			}
+			if err = storePageRecord(recordPath, source, name); err != nil {
 				return i, totalBytes, err
 			}
 			totalBytes += n
@@ -695,7 +810,7 @@ func saveMyreadingImageBytes(payload []byte, contentType, rawURL, out string, in
 	if len(payload) == 0 {
 		return 0, fmt.Errorf("empty browser resource")
 	}
-	if len(payload) > 80*1024*1024 {
+	if len(payload) > maxMyreadingImageBytes {
 		return 0, fmt.Errorf("image response too large: %d bytes", len(payload))
 	}
 	ext := imageExtension(rawURL, contentType)
@@ -726,6 +841,13 @@ func validateDownloadedImage(path, contentType string) error {
 		return err
 	}
 	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if info.Size() > maxMyreadingImageBytes {
+		return errors.New("image exceeds size limit")
+	}
 	config, format, err := image.DecodeConfig(f)
 	if err != nil {
 		return fmt.Errorf("decode image: %w", err)
@@ -733,7 +855,14 @@ func validateDownloadedImage(path, contentType string) error {
 	if strings.TrimSpace(format) == "" || config.Width < 1 || config.Height < 1 {
 		return fmt.Errorf("invalid image dimensions %dx%d", config.Width, config.Height)
 	}
-	return nil
+	if config.Width > maxComicImagePixels/config.Height {
+		return errors.New("image exceeds pixel limit")
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+	_, _, err = image.Decode(f)
+	return err
 }
 
 func imageExtension(raw, contentType string) string {

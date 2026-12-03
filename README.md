@@ -106,8 +106,13 @@ dist\Comic_PC_Portable_20260812105826.zip
 重新制作便携包：
 
 ```powershell
-.\scripts\package-portable.ps1 -Version <14位版本号>
+.\scripts\build.ps1
+.\scripts\package-portable.ps1 -Version <上一步输出的14位版本号> -ChromiumSource <Chromium目录>
 ```
+
+便携打包会核对同一次构建生成的版本和 EXE 校验值。省略 -ChromiumSource 时，优先使用 COMIC_CHROMIUM_SOURCE，否则使用项目下的 runtime/chromium。
+
+下载续传只会复用同一任务及同一页来源的已验证文件。旧版按标题命名的下载目录不会被自动搬迁或覆盖。若启动时任务记录读取失败，程序会保留原文件，并暂停本次运行的自动保存。
 
 ## 目录布局
 

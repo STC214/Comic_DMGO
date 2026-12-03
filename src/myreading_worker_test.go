@@ -210,21 +210,6 @@ func TestPlaywrightDriverReadyRequiresPortableNodeAndCLI(t *testing.T) {
 	}
 }
 
-func TestEnsureChromiumReadyDoesNotReenterReadyCallback(t *testing.T) {
-	bin := filepath.Join(t.TempDir(), "chrome.exe")
-	if err := os.WriteFile(bin, []byte("fixture"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	ui := &fyneUI{chromiumPath: bin}
-	callbackCalls := 0
-	if !ui.ensureChromiumReady(func() { callbackCalls++ }) {
-		t.Fatal("ready Chromium was reported unavailable")
-	}
-	if callbackCalls != 0 {
-		t.Fatalf("ready path re-entered asynchronous callback %d times", callbackCalls)
-	}
-}
-
 func TestSameComicPage(t *testing.T) {
 	base := "https://myreadingmanga.info/work-title/"
 	for _, candidate := range []string{

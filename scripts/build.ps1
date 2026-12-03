@@ -18,7 +18,10 @@ try {
   go build -trimpath -ldflags "-H=windowsgui -X main.appVersion=$version" -o $exe .
   if ($LASTEXITCODE -ne 0) { throw "go build failed: exit=$LASTEXITCODE" }
   Write-Output "Version: $version"
-  Get-FileHash -LiteralPath $exe -Algorithm SHA256
+  $hash = Get-FileHash -LiteralPath $exe -Algorithm SHA256
+  $receipt = @{ version = $version; sha256 = $hash.Hash } | ConvertTo-Json -Compress
+  [IO.File]::WriteAllText($exe + '.build.json', $receipt, [Text.UTF8Encoding]::new($false))
+  $hash
 } finally {
   Pop-Location
 }

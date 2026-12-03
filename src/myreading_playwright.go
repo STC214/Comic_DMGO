@@ -6,20 +6,42 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"sync"
+	"sync/atomic"
 
 	playwright "github.com/mxschmitt/playwright-go"
 )
 
 type playwrightMyreadingBrowser struct {
-	pw      *playwright.Playwright
-	browser playwright.Browser
-	ctx     playwright.BrowserContext
-	page    playwright.Page
-	cdp     playwright.CDPSession
-	process *manualChromiumProcess
-	close   sync.Once
+	pw            *playwright.Playwright
+	browser       playwright.Browser
+	ctx           playwright.BrowserContext
+	page          playwright.Page
+	cdp           playwright.CDPSession
+	process       *manualChromiumProcess
+	close         sync.Once
+	adblockPaused atomic.Bool
+	adblockHits   atomic.Uint64
+	adblockHost   adblockPageHost
 }
+
+func (b *playwrightMyreadingBrowser) installAdblock(_ context.Context, rules *adblockRules) error {
+	return b.page.Route("**/*", func(route playwright.Route) {
+		request := route.Request()
+		if !b.adblockPaused.Load() && !request.IsNavigationRequest() &&
+			rules.blocksForPage(request.URL(), request.ResourceType(), b.adblockHost.get(), adblockHost(b.page.URL())) {
+			if route.Abort("blockedbyclient") == nil {
+				b.adblockHits.Add(1)
+				return
+			}
+		}
+		_ = route.Continue()
+	})
+}
+
+func (b *playwrightMyreadingBrowser) pauseAdblock(pause bool) { b.adblockPaused.Store(pause) }
+func (b *playwrightMyreadingBrowser) adblockMatches() uint64  { return b.adblockHits.Load() }
 
 func newPlaywrightMyreadingBrowser(bin, profile string, headless bool, proxy string) (myreadingBrowser, error) {
 	runOptions := []*playwright.RunOptions(nil)
@@ -86,9 +108,11 @@ func (b *playwrightMyreadingBrowser) Snapshot(ctx context.Context, target string
 	if b.page == nil {
 		return myreadingSnapshot{}, errBrowserClosed
 	}
+	b.adblockHost.set(target)
 	if _, err := b.page.Goto(target, playwright.PageGotoOptions{WaitUntil: playwright.WaitUntilStateDomcontentloaded, Timeout: playwright.Float(90000)}); err != nil {
 		return myreadingSnapshot{}, err
 	}
+	b.adblockHost.set(b.page.URL())
 	first, err := b.CurrentSnapshot(ctx)
 	if err != nil {
 		return myreadingSnapshot{}, err
@@ -141,6 +165,7 @@ func (b *playwrightMyreadingBrowser) Resource(ctx context.Context, rawURL string
 		}
 	}
 	var requestID string
+	var resourceBytes atomic.Int64
 	handler := func(event map[string]any) {
 		method, _ := event["method"].(string)
 		params, _ := event["params"].(map[string]any)
@@ -152,6 +177,11 @@ func (b *playwrightMyreadingBrowser) Resource(ctx context.Context, rawURL string
 			}
 		case "Network.dataReceived":
 			id, _ := params["requestId"].(string)
+			if id != "" && id == requestID {
+				if n, ok := params["dataLength"].(float64); ok && n > 0 {
+					resourceBytes.Add(int64(n))
+				}
+			}
 			if id == requestID && id != "" && transferred != nil {
 				if n, ok := params["encodedDataLength"].(float64); ok && n > 0 {
 					transferred(int64(n))
@@ -203,7 +233,18 @@ func (b *playwrightMyreadingBrowser) Resource(ctx context.Context, rawURL string
 	if !result.OK {
 		return nil, "", fmt.Errorf("browser fetch: %s", result.Error)
 	}
+	length, _ := strconv.ParseInt(response.Headers()["content-length"], 10, 64)
+	if resourceBytes.Load() <= 0 &&
+		(length <= 0 || response.Headers()["content-encoding"] != "") {
+		return nil, "", fmt.Errorf("browser did not report a usable image size")
+	}
+	if length > maxMyreadingImageBytes || resourceBytes.Load() > maxMyreadingImageBytes {
+		return nil, "", fmt.Errorf("browser image exceeds size limit")
+	}
 	payload, err := response.Body()
+	if len(payload) > maxMyreadingImageBytes {
+		return nil, "", fmt.Errorf("browser image exceeds size limit")
+	}
 	return payload, response.Headers()["content-type"], err
 }
 func (b *playwrightMyreadingBrowser) SetVisible(visible bool) error {

@@ -112,27 +112,29 @@ func (ui *fyneUI) installWindowCaption(startupPlacement persistedWindowPlacement
 	// Fyne creates the HWND asynchronously when Show is first processed.
 	for i := 0; i < 80 && !ui.closing.Load(); i++ {
 		var ready bool
-		native.RunNative(func(value any) {
-			ctx, ok := value.(driver.WindowsWindowContext)
-			if !ok || ctx.HWND == 0 || ui.closing.Load() {
-				return
-			}
-			ready = true
-			hwnd := win.HWND(ctx.HWND)
-			if !win.IsWindowVisible(hwnd) {
-				ready = false
-				return
-			}
-			if attachWindowCaption(hwnd, ui) {
-				ui.captionHWND.Store(uintptr(hwnd))
-				ui.caption.Show()
-				ui.root.Refresh()
-				fitStartupWindow(hwnd, startupPlacement)
-				log.Printf("native window caption enabled scale=%g", ui.window.Canvas().Scale())
-			} else {
-				fitStartupWindow(hwnd, startupPlacement)
-			}
-		})
+		ui.app.Driver().DoFromGoroutine(func() {
+			native.RunNative(func(value any) {
+				ctx, ok := value.(driver.WindowsWindowContext)
+				if !ok || ctx.HWND == 0 || ui.closing.Load() {
+					return
+				}
+				ready = true
+				hwnd := win.HWND(ctx.HWND)
+				if !win.IsWindowVisible(hwnd) {
+					ready = false
+					return
+				}
+				if attachWindowCaption(hwnd, ui) {
+					ui.captionHWND.Store(uintptr(hwnd))
+					ui.caption.Show()
+					ui.root.Refresh()
+					fitStartupWindow(hwnd, startupPlacement)
+					log.Printf("native window caption enabled scale=%g", ui.window.Canvas().Scale())
+				} else {
+					fitStartupWindow(hwnd, startupPlacement)
+				}
+			})
+		}, true)
 		if ready {
 			return
 		}

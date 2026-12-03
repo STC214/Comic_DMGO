@@ -1,13 +1,20 @@
 ﻿param(
-  [Parameter(Mandatory = $true)][string]$Version,
-  [string]$ChromiumSource = 'F:\Project\01_Comics_Images\02_comic_downloader\runtime\chromium',
+  [Parameter(Mandatory = $true)][ValidatePattern('^\d{14}$')][string]$Version,
+  [string]$ChromiumSource = $env:COMIC_CHROMIUM_SOURCE,
   [string]$PlaywrightDriver = "$env:LOCALAPPDATA\ms-playwright-go\1.61.1"
 )
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 $source = Join-Path $root 'src'
+if (!$ChromiumSource) { $ChromiumSource = Join-Path $root 'runtime\chromium' }
 $exe = Join-Path $root 'bin\ComicPC.exe'
 if (!(Test-Path -LiteralPath $exe -PathType Leaf)) { throw "Missing executable: $exe" }
+$receiptPath = $exe + '.build.json'
+if (!(Test-Path -LiteralPath $receiptPath -PathType Leaf)) { throw 'Missing build receipt; run scripts/build.ps1 first' }
+$receipt = [IO.File]::ReadAllText($receiptPath) | ConvertFrom-Json
+if ($receipt.version -cne $Version -or $receipt.sha256 -ne (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash) {
+  throw 'Build receipt, requested version, or executable checksum mismatch; rebuild before packaging'
+}
 if (!(Test-Path -LiteralPath (Join-Path $ChromiumSource 'chrome.exe') -PathType Leaf)) { throw "Missing Chromium: $ChromiumSource" }
 if (!(Test-Path -LiteralPath (Join-Path $PlaywrightDriver 'node.exe') -PathType Leaf) -or
     !(Test-Path -LiteralPath (Join-Path $PlaywrightDriver 'package\cli.js') -PathType Leaf)) {
@@ -20,6 +27,9 @@ if (Test-Path -LiteralPath $bundle) { throw "Bundle already exists: $bundle" }
 if (Test-Path -LiteralPath $zip) { throw "Archive already exists: $zip" }
 New-Item -ItemType Directory -Force -Path $bundle,(Join-Path $bundle 'runtime'),(Join-Path $bundle 'workers'),(Join-Path $bundle 'download'),(Join-Path $bundle 'logs'),(Join-Path $bundle '.tmp') | Out-Null
 Copy-Item -LiteralPath $exe -Destination (Join-Path $bundle 'Comic_PC.exe')
+if ((Get-FileHash -LiteralPath (Join-Path $bundle 'Comic_PC.exe') -Algorithm SHA256).Hash -ne $receipt.sha256) {
+  throw 'Copied executable checksum changed while packaging'
+}
 Copy-Item -LiteralPath (Join-Path $source 'config.json') -Destination $bundle
 Copy-Item -LiteralPath (Join-Path $source 'assets') -Destination $bundle -Recurse
 Copy-Item -LiteralPath $ChromiumSource -Destination (Join-Path $bundle 'runtime') -Recurse

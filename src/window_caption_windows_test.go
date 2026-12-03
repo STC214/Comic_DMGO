@@ -417,9 +417,24 @@ func startCaptionTestDesktop(t *testing.T, exe, root string) (windows.ProcessInf
 			t.Fatalf("failed to use physical coordinates on the test thread: %v", err)
 		}
 	}
-	startup := windows.StartupInfo{Desktop: namePtr}
+	// windowsgui has no console; keep panic output in the disposable fixture.
+	tracePath := filepath.Join(root, "native-process.log")
+	sa := windows.SecurityAttributes{Length: uint32(unsafe.Sizeof(windows.SecurityAttributes{})), InheritHandle: 1}
+	trace, err := windows.CreateFile(windows.StringToUTF16Ptr(tracePath), windows.GENERIC_WRITE, windows.FILE_SHARE_READ, &sa, windows.CREATE_ALWAYS, windows.FILE_ATTRIBUTE_NORMAL, 0)
+	if err != nil {
+		t.Fatalf("failed to capture test process output: %v", err)
+	}
+	defer windows.CloseHandle(trace)
+	t.Cleanup(func() {
+		if t.Failed() {
+			if data, err := os.ReadFile(tracePath); err == nil && len(data) > 0 {
+				t.Logf("isolated process output:\n%s", data)
+			}
+		}
+	})
+	startup := windows.StartupInfo{Desktop: namePtr, Flags: windows.STARTF_USESTDHANDLES, StdOutput: trace, StdErr: trace}
 	startup.Cb = uint32(unsafe.Sizeof(startup))
-	err = windows.CreateProcess(windows.StringToUTF16Ptr(exe), nil, nil, nil, false, 0, nil, windows.StringToUTF16Ptr(root), &startup, &app)
+	err = windows.CreateProcess(windows.StringToUTF16Ptr(exe), nil, nil, nil, true, 0, nil, windows.StringToUTF16Ptr(root), &startup, &app)
 	if err != nil {
 		t.Fatalf("failed to start the app on the isolated desktop: %v", err)
 	}

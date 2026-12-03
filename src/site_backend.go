@@ -657,7 +657,9 @@ func (a siteAdapter) recoverMyreadingVerification(m *Manager, id int, task Task)
 		return
 	}
 	defer daemon.Close()
-	m.registerActiveWorker(id, daemon)
+	if !m.registerActiveWorker(id, daemon) {
+		return
+	}
 	defer m.unregisterActiveWorker(id, daemon)
 
 	contentProfile, err := ensureTaskBrowserProfile(id, a.name, "content", chromiumPath, "", false)
@@ -752,7 +754,9 @@ func (a siteAdapter) recoverMyreadingVerification(m *Manager, id int, task Task)
 		m.setState(id, TaskError, clampTaskProgress(task.Percent), "headless resume helper unavailable")
 		return
 	}
-	m.registerActiveWorker(id, resumeDaemon)
+	if !m.registerActiveWorker(id, resumeDaemon) {
+		return
+	}
 	defer m.unregisterActiveWorker(id, resumeDaemon)
 	defer resumeDaemon.Close()
 	a.applyProgressHook(resumeDaemon, m, id)
@@ -803,7 +807,9 @@ func (m *Manager) runSiteTask(id int, task Task, adapter siteAdapter) {
 		log.Printf("%s worker unavailable id=%d", adapter.label, id)
 		return
 	}
-	m.registerActiveWorker(id, daemon)
+	if !m.registerActiveWorker(id, daemon) {
+		return
+	}
 	defer m.unregisterActiveWorker(id, daemon)
 	defer daemon.Close()
 	adapter.applyProgressHook(daemon, m, id)

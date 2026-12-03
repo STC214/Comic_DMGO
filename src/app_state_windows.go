@@ -3,12 +3,18 @@
 package main
 
 import (
+	"crypto/sha256"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+
+	"golang.org/x/sys/windows"
 )
 
 const persistedAppStateVersion = 5
@@ -54,6 +60,29 @@ type persistedAppState struct {
 }
 
 var persistedStateMu sync.Mutex
+var persistedStateReadOnly atomic.Bool
+
+func lockAppStateDirectory(root string) (windows.Handle, error) {
+	path, err := filepath.Abs(root)
+	if err != nil {
+		return 0, err
+	}
+	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+		path = resolved
+	}
+	key := sha256.Sum256([]byte(strings.ToLower(filepath.Clean(path))))
+	name := windows.StringToUTF16Ptr(fmt.Sprintf("Global\\ComicPC-state-%x", key))
+	h, err := windows.CreateMutex(nil, false, name)
+	if err != nil {
+		if h != 0 {
+			_ = windows.CloseHandle(h)
+		}
+		return 0, err
+	}
+	return h, nil
+}
+
+func unlockAppStateDirectory(h windows.Handle) { _ = windows.CloseHandle(h) }
 
 func persistedStatePath() string {
 	return filepath.Join(runtimeRootDir(), "comic_downloader_state.json")
@@ -97,6 +126,9 @@ func parsePersistedAppState(data []byte) (*persistedAppState, error) {
 }
 
 func savePersistedAppState(state *persistedAppState) error {
+	if persistedStateReadOnly.Load() {
+		return errors.New("original task state could not be read; saving disabled until it is recovered")
+	}
 	if state == nil {
 		return nil
 	}

@@ -44,7 +44,6 @@ var fyneWindowTitle = "\u6f2b\u753b\u4e0b\u8f7d\u5668"
 var comicUIFontOnce sync.Once
 var comicUIFontRegular fyne.Resource
 var comicUIFontBold fyne.Resource
-var enumWindowsProc = syscall.NewLazyDLL("user32.dll").NewProc("EnumWindows")
 
 type fyneComicTheme struct {
 	base fyne.Theme
@@ -257,12 +256,14 @@ type fyneUI struct {
 	autoRetryTaskIDs    map[int]bool
 	chromiumPath        string
 	chromiumSetupActive atomic.Bool
+	chromiumInstalling  atomic.Bool
 	taskRangeDragActive bool
 	taskRangeDragAnchor int
 	taskRangeDragAppend bool
 	taskRangeDragLast   int
 	taskRangeDragSelect bool
 	lastAdblockSig      string
+	adblockUpdating     atomic.Bool
 	lastStatusSig       string
 
 	refreshPending  atomic.Bool
@@ -314,6 +315,9 @@ func runNativeUI(manager *Manager, persisted *persistedAppState) error {
 		startupPlacement = persisted.UI.Window
 	}
 	ui.window.Show()
+	if persistedStateReadOnly.Load() {
+		dialog.ShowInformation("任务记录已保护", "任务记录读取失败。原文件已保留，本次运行不会覆盖它；请退出并恢复记录后重新打开。", ui.window)
+	}
 	go ui.installWindowCaption(startupPlacement)
 	ui.windowReady.Store(true)
 	ui.startAutoPersistLoop()
@@ -366,10 +370,10 @@ func newFyneUI(manager *Manager, persisted *persistedAppState) *fyneUI {
 		ui.setExitProgress("Exiting, cleaning up resources.", "Preparing to save task state")
 		go func() {
 			ui.stopAutoPersistLoop()
-			ui.runOnMain(func() {
+			ui.app.Driver().DoFromGoroutine(func() {
 				ui.setExitProgress("Exiting, cleaning up resources.", "Saving task state")
-			})
-			ui.savePersistedStateWithWindow(windowPlacement)
+				ui.savePersistedStateWithWindow(windowPlacement)
+			}, true)
 			ui.runOnMain(func() {
 				ui.setExitProgress("Exiting, cleaning up resources.", "Closing active workers and resources")
 			})
@@ -1107,13 +1111,13 @@ func (ui *fyneUI) runTaskAction(id int, action string) {
 		return
 	}
 	ok := ui.manager.applyTaskAction(id, action)
-	if ok && action == "retry" {
-		if task := ui.taskByID(id); task != nil && (task.Worker == "myreadingmanga" || task.WorkerSource == "site:myreadingmanga") {
-			delete(ui.autoRetryTaskIDs, id)
-			log.Printf("manual retry reset auto-retry state id=%d worker=%s source=%s", id, task.Worker, task.WorkerSource)
-		}
-	}
 	ui.runOnMain(func() {
+		if ok && action == "retry" {
+			if task := ui.taskByID(id); task != nil && (task.Worker == "myreadingmanga" || task.WorkerSource == "site:myreadingmanga") {
+				delete(ui.autoRetryTaskIDs, id)
+				log.Printf("manual retry reset auto-retry state id=%d worker=%s source=%s", id, task.Worker, task.WorkerSource)
+			}
+		}
 		if ok {
 			ui.setStatus(fmt.Sprintf("%s #%d", actionName(action), id))
 		} else {
@@ -1697,19 +1701,15 @@ func (ui *fyneUI) requestRefresh() {
 			ui.refreshPending.Store(false)
 			return
 		}
-		defer ui.refreshPending.Store(false)
-		if runner, ok := ui.app.Driver().(interface{ RunOnMain(func()) }); ok {
-			runner.RunOnMain(func() {
-				ui.refresh()
-			})
-			return
-		}
-		ui.refresh()
+		ui.runOnMain(func() {
+			ui.refreshPending.Store(false)
+			ui.refresh()
+		})
 	}()
 }
 
 func (ui *fyneUI) requestPersist() {
-	if ui == nil || ui.closing.Load() || ui.shutdownActive.Load() || !ui.windowReady.Load() {
+	if ui == nil || persistedStateReadOnly.Load() || ui.closing.Load() || ui.shutdownActive.Load() || !ui.windowReady.Load() {
 		return
 	}
 	if !ui.persistPending.CompareAndSwap(false, true) {
@@ -1737,18 +1737,10 @@ func (ui *fyneUI) requestPersist() {
 }
 
 func (ui *fyneUI) runOnMain(fn func()) {
-	if ui == nil || fn == nil {
+	if ui == nil || ui.app == nil || fn == nil {
 		return
 	}
-	if ui.app == nil {
-		fn()
-		return
-	}
-	if runner, ok := ui.app.Driver().(interface{ RunOnMain(func()) }); ok {
-		runner.RunOnMain(fn)
-		return
-	}
-	fn()
+	ui.app.Driver().DoFromGoroutine(fn, false)
 }
 
 func (ui *fyneUI) refresh() {
@@ -2474,23 +2466,32 @@ func (ui *fyneUI) showConcurrencyDialog() {
 	form.Show()
 }
 func (ui *fyneUI) updateAdblockRulesFromMenu() {
-	if ui == nil || ui.window == nil {
+	if ui == nil || ui.window == nil || !ui.adblockUpdating.CompareAndSwap(false, true) {
 		return
 	}
 	ui.setStatus("\u6b63\u5728\u66f4\u65b0\u5e7f\u544a\u62e6\u622a\u89c4\u5219...")
 	go func() {
 		err := updateAdblockRulesNow()
 		ui.runOnMain(func() {
+			defer ui.adblockUpdating.Store(false)
+			if ui.closing.Load() {
+				return
+			}
 			if err != nil {
 				log.Printf("adblock manual refresh failed: %v", err)
-				dialog.ShowError(err, ui.window)
+				if loadAdblockStatus().Ready {
+					dialog.ShowError(fmt.Errorf("更新失败，继续使用上次验证过的规则：%w", err), ui.window)
+				} else {
+					dialog.ShowError(err, ui.window)
+				}
 				ui.setStatus("\u5e7f\u544a\u62e6\u622a\u89c4\u5219\u66f4\u65b0\u5931\u8d25")
 				ui.requestRefresh()
 				return
 			}
 			ui.setStatus("\u5e7f\u544a\u62e6\u622a\u89c4\u5219\u5df2\u66f4\u65b0")
 			ui.requestRefresh()
-			dialog.ShowInformation("\u5e7f\u544a\u62e6\u622a\u5df2\u66f4\u65b0", "\u5e7f\u544a\u62e6\u622a\u89c4\u5219\u5df2\u5237\u65b0\u6210\u529f\u3002", ui.window)
+			status := loadAdblockStatus()
+			dialog.ShowInformation("广告拦截已更新", fmt.Sprintf("已加载 %d 条域名拦截规则，忽略 %d 条不支持的规则。新任务将使用更新后的规则。", status.PatternCount, status.IgnoredCount), ui.window)
 		})
 	}()
 }
@@ -2596,6 +2597,10 @@ func (ui *fyneUI) showChromiumSetupDialog(onReady func()) {
 	dlg.Show()
 }
 func (ui *fyneUI) runChromiumAutoDownload(onReady func()) {
+	if !ui.chromiumInstalling.CompareAndSwap(false, true) {
+		return
+	}
+	defer ui.chromiumInstalling.Store(false)
 	runtimeRoot := runtimeRootDir()
 	ui.runOnMain(func() { ui.setStatus("\u6b63\u5728\u4e0b\u8f7d Chromium...") })
 	chromiumExe, err := downloadChromiumToRuntime(runtimeRoot)

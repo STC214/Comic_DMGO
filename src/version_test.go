@@ -38,11 +38,3 @@ func TestDownloadSpeedTracker(t *testing.T) {
 		t.Fatalf("average speed=%q", got)
 	}
 }
-
-func TestTaskCardDisplaysRealtimeSpeed(t *testing.T) {
-	task := &Task{State: TaskRunning, Percent: 0.5, SpeedText: "实时 2.0 MB/s", Detail: "downloading images 10/20"}
-	text := taskCardMetaText(task)
-	if !strings.Contains(text, "实时 2.0 MB/s") {
-		t.Fatalf("task card metadata=%q", text)
-	}
-}

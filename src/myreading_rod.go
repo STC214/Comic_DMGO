@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -20,12 +21,68 @@ import (
 	"github.com/lxn/win"
 )
 
+var enumWindowsProc = syscall.NewLazyDLL("user32.dll").NewProc("EnumWindows")
+
 type rodMyreadingBrowser struct {
-	browser *rod.Browser
-	page    *rod.Page
-	process *manualChromiumProcess
-	close   sync.Once
+	browser       *rod.Browser
+	page          *rod.Page
+	process       *manualChromiumProcess
+	close         sync.Once
+	adblockPaused atomic.Bool
+	adblockHits   atomic.Uint64
+	adblockHost   adblockPageHost
 }
+
+func (b *rodMyreadingBrowser) installAdblock(ctx context.Context, rules *adblockRules) error {
+	ctx, cancel := context.WithCancel(ctx)
+	p := b.page.Context(ctx)
+	events := b.browser.Context(ctx).Event()
+	if err := (proto.FetchEnable{}).Call(p); err != nil {
+		cancel()
+		return err
+	}
+	go func() {
+		defer cancel()
+		for msg := range events {
+			if msg.SessionID != p.SessionID {
+				continue
+			}
+			var e proto.FetchRequestPaused
+			if !msg.Load(&e) || e.Request == nil {
+				continue
+			}
+			call := p.Timeout(3 * time.Second)
+			if e.ResourceType == proto.NetworkResourceTypeDocument && e.FrameID == p.FrameID {
+				b.adblockHost.set(e.Request.URL)
+			}
+			if !b.adblockPaused.Load() && rules.blocksForPage(e.Request.URL, string(e.ResourceType), b.adblockHost.get()) {
+				if err := (proto.FetchFailRequest{RequestID: e.RequestID, ErrorReason: proto.NetworkErrorReasonBlockedByClient}).Call(call); err == nil {
+					call.CancelTimeout()
+					b.adblockHits.Add(1)
+					continue
+				}
+			}
+			call.CancelTimeout()
+			call = p.Timeout(3 * time.Second)
+			err := (proto.FetchContinueRequest{RequestID: e.RequestID}).Call(call)
+			call.CancelTimeout()
+			if err != nil && ctx.Err() == nil {
+				b.pauseAdblock(true)
+				call = p.Timeout(3 * time.Second)
+				disableErr := (proto.FetchDisable{}).Call(call)
+				call.CancelTimeout()
+				log.Printf("adblock Rod request continuation failed: %v; disable: %v", err, disableErr)
+				if disableErr == nil {
+					return
+				}
+			}
+		}
+	}()
+	return nil
+}
+
+func (b *rodMyreadingBrowser) pauseAdblock(pause bool) { b.adblockPaused.Store(pause) }
+func (b *rodMyreadingBrowser) adblockMatches() uint64  { return b.adblockHits.Load() }
 
 type manualChromiumProcess struct {
 	cmd      *exec.Cmd
@@ -290,6 +347,7 @@ func (b *rodMyreadingBrowser) Snapshot(ctx context.Context, target string) (myre
 		return myreadingSnapshot{}, errBrowserClosed
 	}
 	p := b.page.Context(ctx).Timeout(180 * time.Second)
+	b.adblockHost.set(target)
 	if err := p.Navigate(target); err != nil {
 		return myreadingSnapshot{}, err
 	}
@@ -322,6 +380,8 @@ func (b *rodMyreadingBrowser) Resource(ctx context.Context, rawURL string, trans
 	// original incremental reader-page/network-cache downloader.
 	_ = proto.NetworkSetCacheDisabled{CacheDisabled: true}.Call(p)
 	var requestID proto.NetworkRequestID
+	var resourceBytes atomic.Int64
+	var resourceComplete atomic.Bool
 	eventsDone := make(chan struct{})
 	eventPage, stopEvents := p.WithCancel()
 	waitEvents := eventPage.EachEvent(
@@ -331,12 +391,19 @@ func (b *rodMyreadingBrowser) Resource(ctx context.Context, rawURL string, trans
 			}
 		},
 		func(e *proto.NetworkDataReceived) {
+			if requestID != "" && e.RequestID == requestID {
+				resourceBytes.Add(int64(e.DataLength))
+			}
 			if requestID != "" && e.RequestID == requestID && e.EncodedDataLength > 0 && transferred != nil {
 				transferred(int64(e.EncodedDataLength))
 			}
 		},
 		func(e *proto.NetworkLoadingFinished) bool {
-			return requestID != "" && e.RequestID == requestID
+			if requestID == "" || e.RequestID != requestID {
+				return false
+			}
+			resourceComplete.Store(true)
+			return true
 		},
 		func(e *proto.NetworkLoadingFailed) bool {
 			return requestID != "" && e.RequestID == requestID
@@ -394,9 +461,18 @@ func (b *rodMyreadingBrowser) Resource(ctx context.Context, rawURL string, trans
 		}
 		return nil, "", fmt.Errorf("%s", message)
 	}
+	if !resourceComplete.Load() || resourceBytes.Load() <= 0 {
+		return nil, "", fmt.Errorf("browser did not report a complete image size")
+	}
+	if resourceBytes.Load() > maxMyreadingImageBytes {
+		return nil, "", fmt.Errorf("browser image exceeds size limit")
+	}
 	payload, err := p.GetResource(rawURL)
 	if err != nil {
 		return nil, "", err
+	}
+	if len(payload) > maxMyreadingImageBytes {
+		return nil, "", fmt.Errorf("browser image exceeds size limit")
 	}
 	return payload, "", nil
 }

@@ -126,6 +126,13 @@ func resolveStaticThumbnailPath(raw string) string {
 }
 
 func decodeStaticThumbnailImage(srcPath string) (image.Image, error) {
+	info, err := os.Stat(srcPath)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() || info.Size() > maxMyreadingImageBytes {
+		return nil, fmt.Errorf("thumbnail source exceeds file limit or is not a regular file")
+	}
 	data, err := os.ReadFile(srcPath)
 	if err != nil {
 		return nil, err
@@ -166,6 +173,13 @@ func decodeStaticThumbnailImage(srcPath string) (image.Image, error) {
 				return nil, fmt.Errorf("animated AVIF skipped")
 			}
 		}
+	}
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(data))
+	if err != nil {
+		return nil, err
+	}
+	if cfg.Height < 1 || cfg.Width < 1 || cfg.Width > maxComicImagePixels/cfg.Height {
+		return nil, fmt.Errorf("thumbnail source exceeds pixel limit")
 	}
 	img, _, err := image.Decode(bytes.NewReader(data))
 	return img, err

@@ -177,19 +177,31 @@ func verifyChromiumExecutable(chromiumPath string) error {
 	}
 }
 
+var chromiumInstallMu sync.Mutex
+
 func downloadChromiumToRuntime(runtimeRoot string) (string, error) {
+	if !chromiumInstallMu.TryLock() {
+		return "", errors.New("Chromium installation is already in progress")
+	}
+	defer chromiumInstallMu.Unlock()
 	runtimeRoot = strings.TrimSpace(runtimeRoot)
 	if runtimeRoot == "" {
 		runtimeRoot = runtimeRootDir()
 	}
 	targetRoot := filepath.Join(runtimeRoot, "chromium")
-	tempRoot := filepath.Join(projectRootDir(), ".chromium-download")
-	if err := os.MkdirAll(tempRoot, 0o755); err != nil {
-		return "", err
-	}
 	if err := os.MkdirAll(runtimeRoot, 0o755); err != nil {
 		return "", err
 	}
+	tempRoot, err := os.MkdirTemp(runtimeRoot, ".chromium-install-")
+	if err != nil {
+		return "", err
+	}
+	keepStaging := false
+	defer func() {
+		if !keepStaging {
+			_ = os.RemoveAll(tempRoot)
+		}
+	}()
 
 	mirrors := []string{
 		"https://repo.huaweicloud.com/chromium-browser-snapshots",
@@ -206,9 +218,6 @@ func downloadChromiumToRuntime(runtimeRoot string) (string, error) {
 	}
 
 	extractRoot := filepath.Join(tempRoot, "extract")
-	if err := os.RemoveAll(extractRoot); err != nil {
-		return "", err
-	}
 	if err := os.MkdirAll(extractRoot, 0o755); err != nil {
 		return "", err
 	}
@@ -221,27 +230,46 @@ func downloadChromiumToRuntime(runtimeRoot string) (string, error) {
 		return "", err
 	}
 
-	if err := os.RemoveAll(targetRoot); err != nil {
-		return "", err
-	}
-	if err := os.MkdirAll(targetRoot, 0o755); err != nil {
-		return "", err
-	}
-	if err := copyDirContents(chromeRoot, targetRoot); err != nil {
-		return "", err
-	}
-
-	chromiumExe := resolveChromiumExecutablePath(filepath.Join(targetRoot, "chrome.exe"))
-	if chromiumExe == "" {
-		chromiumExe = resolveChromiumExecutableInDir(targetRoot)
-	}
+	chromiumExe := resolveChromiumExecutableInDir(chromeRoot)
 	if chromiumExe == "" {
 		return "", errors.New("chromium download finished but chrome.exe was not found")
 	}
 	if err := verifyChromiumExecutable(chromiumExe); err != nil {
 		return "", err
 	}
-	return chromiumExe, nil
+	rel, err := filepath.Rel(chromeRoot, chromiumExe)
+	if err != nil {
+		return "", err
+	}
+	backup := filepath.Join(tempRoot, "previous")
+	keepStaging, err = swapChromiumDir(targetRoot, chromeRoot, backup, os.Rename)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(targetRoot, rel), nil
+}
+
+// Keep the backup on disk if the filesystem also refuses to restore it.
+func swapChromiumDir(target, staged, backup string, rename func(string, string) error) (bool, error) {
+	_, err := os.Stat(target)
+	hadTarget := err == nil
+	if err != nil && !os.IsNotExist(err) {
+		return false, err
+	}
+	if hadTarget {
+		if err := rename(target, backup); err != nil {
+			return false, err
+		}
+	}
+	if err := rename(staged, target); err != nil {
+		if hadTarget {
+			if rollbackErr := rename(backup, target); rollbackErr != nil {
+				return true, fmt.Errorf("install: %v; restore failed, existing Chromium kept at %s: %w", err, backup, rollbackErr)
+			}
+		}
+		return false, err
+	}
+	return false, nil
 }
 
 func chromiumSnapshotRevision(mirrors []string) (string, error) {
