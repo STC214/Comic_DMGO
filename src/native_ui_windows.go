@@ -764,7 +764,6 @@ func (ui *nativeUI) refreshMeta(state AppState) {
 	ui.lastMetaSig = sig
 	status := fmt.Sprintf("就绪 | 队列 %d | 运行 %d | 完成 %d | 失败 %d | 暂停 %d", state.Queue, state.Counts.Running, state.Counts.Done, state.Counts.Error, state.Counts.Paused)
 	setWindowText(ui.statusBar, status)
-	ui.footerBar = ui.createStatic(1000, 718, 246, 20, appVersionLabel())
 }
 
 func (ui *nativeUI) refreshLogs() {

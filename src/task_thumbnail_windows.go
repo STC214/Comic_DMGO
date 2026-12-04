@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"image"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -125,7 +126,10 @@ func resolveStaticThumbnailPath(raw string) string {
 	return path
 }
 
-func decodeStaticThumbnailImage(srcPath string) (image.Image, error) {
+func readStaticThumbnailSource(srcPath string) ([]byte, error) {
+	if srcPath == "" {
+		return nil, os.ErrNotExist
+	}
 	info, err := os.Stat(srcPath)
 	if err != nil {
 		return nil, err
@@ -133,10 +137,30 @@ func decodeStaticThumbnailImage(srcPath string) (image.Image, error) {
 	if !info.Mode().IsRegular() || info.Size() > maxMyreadingImageBytes {
 		return nil, fmt.Errorf("thumbnail source exceeds file limit or is not a regular file")
 	}
-	data, err := os.ReadFile(srcPath)
+	file, err := os.Open(srcPath)
 	if err != nil {
 		return nil, err
 	}
+	defer file.Close()
+	data, err := io.ReadAll(io.LimitReader(file, maxMyreadingImageBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxMyreadingImageBytes {
+		return nil, fmt.Errorf("thumbnail source exceeds file limit")
+	}
+	return data, nil
+}
+
+func decodeStaticThumbnailImage(srcPath string) (image.Image, error) {
+	data, err := readStaticThumbnailSource(srcPath)
+	if err != nil {
+		return nil, err
+	}
+	return decodeStaticThumbnailBytes(data)
+}
+
+func decodeStaticThumbnailBytes(data []byte) (image.Image, error) {
 	// DecodeConfig accepts animated WebP, while Decode does not handle ANMF.
 	if len(data) >= 30 && string(data[:4]) == "RIFF" && string(data[8:16]) == "WEBPVP8X" && data[20]&2 != 0 {
 		return nil, fmt.Errorf("animated WebP skipped")

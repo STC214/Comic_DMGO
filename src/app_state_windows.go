@@ -3,16 +3,19 @@
 package main
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 
 	"golang.org/x/sys/windows"
 )
@@ -117,12 +120,115 @@ func loadPersistedAppStateFromPath(path string) (*persistedAppState, error) {
 }
 
 func parsePersistedAppState(data []byte) (*persistedAppState, error) {
-	var state persistedAppState
+	var state *persistedAppState
 	if err := json.Unmarshal(data, &state); err != nil {
 		return nil, err
 	}
+	if state == nil {
+		return nil, errors.New("task state must be a JSON object, not null")
+	}
+	if state.Version < 0 || state.Version > persistedAppStateVersion {
+		return nil, fmt.Errorf("unsupported task state version %d (maximum supported: %d)", state.Version, persistedAppStateVersion)
+	}
+	// A valid version alone does not establish that this is a task library.
+	// Preserve historical empty libraries, which may explicitly use null.
+	fields, err := persistedStateFields(data)
+	if err != nil {
+		return nil, err
+	}
+	if !fields["tasks"] {
+		return nil, errors.New("task state has no task list")
+	}
+	seenIDs := make(map[int]struct{}, len(state.Tasks))
+	for _, task := range state.Tasks {
+		if task == nil {
+			continue
+		}
+		if task.ID <= 0 || task.ID == math.MaxInt {
+			return nil, fmt.Errorf("invalid task ID %d", task.ID)
+		}
+		if _, duplicate := seenIDs[task.ID]; duplicate {
+			return nil, fmt.Errorf("duplicate task ID %d; original state preserved", task.ID)
+		}
+		seenIDs[task.ID] = struct{}{}
+	}
+	if state.NextTaskID < 0 || state.NextTaskID == math.MaxInt {
+		return nil, fmt.Errorf("invalid next task ID %d", state.NextTaskID)
+	}
 	state.normalize()
-	return &state, nil
+	return state, nil
+}
+
+func persistedStateFields(data []byte) (map[string]bool, error) {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	if token, err := dec.Token(); err != nil || token != json.Delim('{') {
+		return nil, errors.New("task state must be an object")
+	}
+	return stateObjectFields(dec, 0)
+}
+
+func stateObjectFields(dec *json.Decoder, depth int) (map[string]bool, error) {
+	fields := make(map[string]bool)
+	for dec.More() {
+		token, err := dec.Token()
+		key, ok := token.(string)
+		if err != nil || !ok {
+			return nil, errors.New("invalid task state field")
+		}
+		// Match encoding/json's Unicode simple folding, not just lowercase.
+		key = foldPersistedStateKey(key)
+		if fields[key] {
+			return nil, fmt.Errorf("duplicate task state field %q", key)
+		}
+		fields[key] = true
+		if err := checkStateValue(dec, depth+1); err != nil {
+			return nil, err
+		}
+	}
+	_, err := dec.Token()
+	return fields, err
+}
+
+func foldPersistedStateKey(key string) string {
+	return strings.Map(func(r rune) rune {
+		if r > unicode.MaxASCII {
+			for {
+				next := unicode.SimpleFold(r)
+				if next <= r {
+					r = next
+					break
+				}
+				r = next
+			}
+		}
+		// Keep the ASCII representative lowercase for fields["tasks"].
+		if r >= 'A' && r <= 'Z' {
+			r += 'a' - 'A'
+		}
+		return r
+	}, key)
+}
+
+func checkStateValue(dec *json.Decoder, depth int) error {
+	if depth > 64 {
+		return errors.New("task state nesting exceeds limit")
+	}
+	token, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	switch token {
+	case json.Delim('{'):
+		_, err = stateObjectFields(dec, depth)
+	case json.Delim('['):
+		for dec.More() {
+			if err := checkStateValue(dec, depth+1); err != nil {
+				return err
+			}
+		}
+		_, err = dec.Token()
+	}
+	return err
 }
 
 func savePersistedAppState(state *persistedAppState) error {

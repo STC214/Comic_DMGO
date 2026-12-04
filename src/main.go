@@ -8,12 +8,14 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"math/rand"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -181,33 +183,35 @@ func (b *LogBuffer) Snapshot() []string {
 }
 
 type Manager struct {
-	mu            sync.Mutex
-	quitOnce      sync.Once
-	nextID        int
-	concurrency   int
-	running       int
-	runningIDs    map[int]bool
-	stopping      bool
-	tasks         map[int]*Task
-	order         []int
-	queue         chan int
-	pending       []int
-	activeWorkers map[int]activeTaskWorker
-	stopped       chan struct{}
-	wake          chan struct{}
+	mu                sync.Mutex
+	quitOnce          sync.Once
+	nextID            int
+	concurrency       int
+	running           int
+	runningIDs        map[int]bool
+	profileCleanupIDs map[int]int // count of outstanding action-owned cleanups
+	stopping          bool
+	tasks             map[int]*Task
+	order             []int
+	queue             chan int
+	pending           []int
+	activeWorkers     map[int]activeTaskWorker
+	stopped           chan struct{}
+	wake              chan struct{}
 }
 
 func NewManager() *Manager {
 	m := &Manager{
-		nextID:        1,
-		concurrency:   1,
-		tasks:         make(map[int]*Task),
-		queue:         make(chan int, 256),
-		pending:       make([]int, 0, 32),
-		activeWorkers: make(map[int]activeTaskWorker),
-		runningIDs:    make(map[int]bool),
-		stopped:       make(chan struct{}),
-		wake:          make(chan struct{}, 1),
+		nextID:            1,
+		concurrency:       1,
+		tasks:             make(map[int]*Task),
+		queue:             make(chan int, 256),
+		pending:           make([]int, 0, 32),
+		activeWorkers:     make(map[int]activeTaskWorker),
+		runningIDs:        make(map[int]bool),
+		profileCleanupIDs: make(map[int]int),
+		stopped:           make(chan struct{}),
+		wake:              make(chan struct{}, 1),
 	}
 	return m
 }
@@ -247,6 +251,17 @@ func (m *Manager) RestoreFromPersistedState(state *persistedAppState) {
 			if copyTask.Detail == "" || strings.EqualFold(copyTask.Detail, "queued") || strings.EqualFold(copyTask.Detail, "starting task") {
 				copyTask.Detail = "restored after restart"
 			}
+		case TaskPaused, TaskDone, TaskError:
+			// Known inactive states already survive a restart as-is.
+		default:
+			// Preserve a recoverable task from older or edited histories but
+			// do not start work based on an unrecognized state.
+			log.Printf("task history restored paused id=%d unknown state=%q", copyTask.ID, copyTask.State)
+			copyTask.State = TaskPaused
+			copyTask.SpeedText = ""
+			if copyTask.Detail == "" {
+				copyTask.Detail = "restored after restart (unrecognized state)"
+			}
 		}
 		if copyTask.CreatedAt.IsZero() {
 			copyTask.CreatedAt = time.Now()
@@ -266,19 +281,28 @@ func (m *Manager) RestoreFromPersistedState(state *persistedAppState) {
 	if nextID <= maxID {
 		nextID = maxID + 1
 	}
-	if nextID <= 0 {
-		nextID = 1
-	}
-	m.nextID = nextID
+	m.nextID = nextFreeTaskID(nextID, func(id int) bool { return m.tasks[id] != nil })
 	if state.Concurrency > 0 {
 		m.concurrency = clampConcurrency(state.Concurrency)
 	}
 }
 
+func nextFreeTaskID(start int, used func(int) bool) int {
+	for {
+		if start <= 0 || start >= math.MaxInt {
+			start = 1
+		}
+		if !used(start) {
+			return start
+		}
+		start++
+	}
+}
+
 func (m *Manager) AddTask(url, title, downloadRoot string, headless bool, httpOnly bool) *Task {
 	m.mu.Lock()
-	id := m.nextID
-	m.nextID++
+	inUse := func(id int) bool { return m.tasks[id] != nil }
+	id := nextFreeTaskID(m.nextID, inUse)
 	now := time.Now()
 	worker := ""
 	route := prefilterSiteRoute(url)
@@ -302,13 +326,15 @@ func (m *Manager) AddTask(url, title, downloadRoot string, headless bool, httpOn
 		UpdatedAt:    now,
 	}
 	m.tasks[id] = task
+	m.nextID = nextFreeTaskID(id+1, inUse)
 	m.order = append([]int{id}, m.order...)
+	added := *task
 	m.mu.Unlock()
 
-	if task.Worker != "" {
-		log.Printf("task queued id=%d url=%s worker=%s route=%s downloadRoot=%s headless=%v httpOnly=%v", id, task.URL, task.Worker, route.source, task.DownloadRoot, task.Headless, task.HttpOnly)
+	if added.Worker != "" {
+		log.Printf("task queued id=%d url=%s worker=%s route=%s downloadRoot=%s headless=%v httpOnly=%v", id, added.URL, added.Worker, route.source, added.DownloadRoot, added.Headless, added.HttpOnly)
 	} else {
-		log.Printf("task queued id=%d url=%s worker=auto route=%s downloadRoot=%s headless=%v httpOnly=%v", id, task.URL, route.source, task.DownloadRoot, task.Headless, task.HttpOnly)
+		log.Printf("task queued id=%d url=%s worker=auto route=%s downloadRoot=%s headless=%v httpOnly=%v", id, added.URL, route.source, added.DownloadRoot, added.Headless, added.HttpOnly)
 	}
 	signalAppRefresh()
 	select {
@@ -317,7 +343,7 @@ func (m *Manager) AddTask(url, title, downloadRoot string, headless bool, httpOn
 		go func() { m.queue <- id }()
 	}
 	m.signalScheduler()
-	return task
+	return &added
 }
 
 func defaultHeadlessForTask(rawURL, worker string) bool {
@@ -335,26 +361,56 @@ func defaultHeadlessForRoute(route siteRoute, rawURL string) bool {
 	}
 }
 
+// Parse the address the same way for routing, duplicate detection and browser
+// navigation. Only a leading scheme counts, not one inside a query parameter.
+func parseTaskWebURL(raw string) (*url.URL, error) {
+	text := strings.TrimSpace(raw)
+	if text == "" {
+		return nil, errors.New("empty task URL")
+	}
+	inferredScheme := false
+	switch {
+	case strings.HasPrefix(text, "//"):
+		text = "https:" + text
+		inferredScheme = true
+	case strings.HasPrefix(text, "/"):
+		return nil, errors.New("task URL must include a host")
+	default:
+		schemeEnd := strings.Index(text, "://")
+		firstSep := strings.IndexAny(text, "/?#")
+		if schemeEnd < 0 || (firstSep >= 0 && firstSep < schemeEnd) {
+			text = "https://" + text
+			inferredScheme = true
+		}
+	}
+	parsed, err := url.Parse(text)
+	if err != nil || parsed.Hostname() == "" || (parsed.Scheme != "https" && parsed.Scheme != "http") {
+		return nil, errors.New("task URL must be an HTTP or HTTPS address")
+	}
+	// Without an explicit web scheme, an authority with userinfo is
+	// ambiguous (for example an email address or a mailto link).
+	if inferredScheme && parsed.User != nil {
+		return nil, errors.New("task URL without HTTP or HTTPS scheme must not include user information")
+	}
+	return parsed, nil
+}
+
 func canonicalTaskURL(raw string) string {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return ""
-	}
-	parsed, err := url.Parse(trimmed)
+	parsed, err := parseTaskWebURL(raw)
 	if err != nil {
-		return strings.ToLower(trimmed)
+		return strings.ToLower(strings.TrimSpace(raw))
 	}
-	if parsed.Scheme == "" {
-		parsed.Scheme = "https"
-	}
-	parsed.Scheme = strings.ToLower(parsed.Scheme)
 	parsed.Host = strings.ToLower(parsed.Host)
-	parsed.Fragment = ""
-	path := strings.TrimSuffix(parsed.Path, "/")
-	if path == "" {
-		path = "/"
+	parsed.Fragment, parsed.RawFragment = "", ""
+	switch escaped := parsed.EscapedPath(); {
+	case escaped == "" || escaped == "/":
+		parsed.Path, parsed.RawPath = "/", ""
+	case strings.HasSuffix(escaped, "/"):
+		// Trim a literal separator only; a final %2F is part of the
+		// escaped address and can identify a different resource.
+		parsed.Path = strings.TrimSuffix(parsed.Path, "/")
+		parsed.RawPath = strings.TrimSuffix(parsed.RawPath, "/")
 	}
-	parsed.Path = path
 	return parsed.String()
 }
 
@@ -492,15 +548,13 @@ func (m *Manager) ImportHistoryTasks(tasks []*Task) ImportHistoryResult {
 			continue
 		}
 
-		if copyTask.ID <= 0 || usedIDs[copyTask.ID] {
-			copyTask.ID = m.nextID
-			for usedIDs[copyTask.ID] {
-				copyTask.ID++
-			}
+		isUsed := func(id int) bool { return usedIDs[id] }
+		if copyTask.ID <= 0 || copyTask.ID == math.MaxInt || isUsed(copyTask.ID) {
+			copyTask.ID = nextFreeTaskID(m.nextID, isUsed)
 		}
 		usedIDs[copyTask.ID] = true
 		if copyTask.ID >= m.nextID {
-			m.nextID = copyTask.ID + 1
+			m.nextID = nextFreeTaskID(copyTask.ID+1, isUsed)
 		}
 		if key != "" {
 			existingURLs[key] = true
@@ -642,7 +696,7 @@ func (m *Manager) Snapshot() AppState {
 
 	return AppState{
 		Tasks:       tasks,
-		Queue:       len(m.queue) + len(m.pending),
+		Queue:       counts.Queued,
 		Concurrency: m.concurrency,
 		Counts:      counts,
 		Logs:        appLogs.Snapshot(),
@@ -682,7 +736,7 @@ func (m *Manager) workerLoop() {
 			return
 		case taskID := <-m.queue:
 			m.mu.Lock()
-			if task, ok := m.tasks[taskID]; ok && task.State == TaskQueued {
+			if task, ok := m.tasks[taskID]; ok && task.State == TaskQueued && !slices.Contains(m.pending, taskID) {
 				m.pending = append(m.pending, taskID)
 			}
 			m.mu.Unlock()
@@ -692,12 +746,12 @@ func (m *Manager) workerLoop() {
 }
 
 // claimTaskLocked serializes attempts for the same task, including its profile
-// cleanup after Pause/Resume. Other queued tasks may still use free slots.
+// cleanup after Pause/Resume or Retry. Other queued tasks may use free slots.
 func (m *Manager) claimTaskLocked() int {
 	for i := 0; i < len(m.pending); {
 		id := m.pending[i]
 		task := m.tasks[id]
-		if task != nil && task.State == TaskQueued && m.runningIDs[id] {
+		if task != nil && task.State == TaskQueued && (m.runningIDs[id] || m.profileCleanupIDs[id] > 0) {
 			i++
 			continue
 		}
@@ -962,6 +1016,7 @@ func (m *Manager) Pause(id int) bool {
 		delete(m.activeWorkers, id)
 	}
 	task.State = TaskPaused
+	m.pending = removeTaskID(m.pending, id)
 	task.Detail = "paused"
 	task.SpeedText = ""
 	task.UpdatedAt = time.Now()
@@ -1001,7 +1056,7 @@ func (m *Manager) Resume(id int) bool {
 func (m *Manager) Retry(id int) bool {
 	m.mu.Lock()
 	task, ok := m.tasks[id]
-	if !ok {
+	if !ok || m.stopping || m.profileCleanupIDs[id] > 0 {
 		m.mu.Unlock()
 		return false
 	}
@@ -1015,7 +1070,16 @@ func (m *Manager) Retry(id int) bool {
 	}
 	worker := task.Worker
 	m.pending = removeTaskID(m.pending, id)
+	// Publish the requested state before waiting on browser cleanup. A later
+	// cancellation or pause must not be overwritten when cleanup returns.
+	m.profileCleanupIDs[id]++
+	task.State = TaskQueued
+	task.Percent = 0
+	task.Detail = "retry queued"
+	task.SpeedText = ""
+	task.UpdatedAt = time.Now()
 	m.mu.Unlock()
+	signalAppRefresh()
 
 	if daemon != nil {
 		daemon.Close()
@@ -1025,20 +1089,15 @@ func (m *Manager) Retry(id int) bool {
 	}
 
 	m.mu.Lock()
-	task, ok = m.tasks[id]
-	if !ok {
-		m.mu.Unlock()
+	m.finishProfileCleanupLocked(id)
+	ready := !m.stopping && m.tasks[id] == task && task.State == TaskQueued
+	m.mu.Unlock()
+	m.signalScheduler()
+	if !ready {
 		return false
 	}
-	task.State = TaskQueued
-	task.Percent = 0
-	task.Detail = "retry queued"
-	task.SpeedText = ""
-	task.UpdatedAt = time.Now()
-	m.mu.Unlock()
 
 	log.Printf("task retry queued id=%d", id)
-	signalAppRefresh()
 	select {
 	case m.queue <- id:
 	default:
@@ -1048,10 +1107,18 @@ func (m *Manager) Retry(id int) bool {
 	return true
 }
 
+func (m *Manager) finishProfileCleanupLocked(id int) {
+	if m.profileCleanupIDs[id] > 1 {
+		m.profileCleanupIDs[id]--
+	} else {
+		delete(m.profileCleanupIDs, id)
+	}
+}
+
 func (m *Manager) Cancel(id int) bool {
 	m.mu.Lock()
 	task, ok := m.tasks[id]
-	if !ok {
+	if !ok || task.State == TaskDone || task.State == TaskError {
 		m.mu.Unlock()
 		return false
 	}
@@ -1059,25 +1126,25 @@ func (m *Manager) Cancel(id int) bool {
 	if daemon != nil {
 		delete(m.activeWorkers, id)
 	}
-	if task.State == TaskDone || task.State == TaskError {
-		m.mu.Unlock()
-		if daemon != nil {
-			daemon.Close()
-		}
-		return false
-	}
+	m.profileCleanupIDs[id]++
 	task.State = TaskError
 	task.Detail = "cancelled"
+	m.pending = removeTaskID(m.pending, id)
 	task.UpdatedAt = time.Now()
 	task.Percent = 0
 	task.SpeedText = ""
 	m.mu.Unlock()
+	signalAppRefresh()
 	if daemon != nil {
 		daemon.Close()
 	}
 	if err := cleanupTaskBrowserProfiles(id, task.Worker); err != nil {
 		log.Printf("task cancel cleanup failed id=%d worker=%s err=%v", id, task.Worker, err)
 	}
+	m.mu.Lock()
+	m.finishProfileCleanupLocked(id)
+	m.mu.Unlock()
+	m.signalScheduler()
 	log.Printf("task cancelled id=%d", id)
 	signalAppRefresh()
 	return true
@@ -1212,18 +1279,9 @@ func logStartupDiagnostics() {
 }
 
 func taskHost(rawURL string) string {
-	rawURL = strings.TrimSpace(rawURL)
-	if rawURL == "" {
-		return ""
-	}
-	u, err := url.Parse(rawURL)
+	u, err := parseTaskWebURL(rawURL)
 	if err != nil {
 		return ""
-	}
-	if u.Hostname() == "" && !strings.Contains(rawURL, "://") {
-		if parsed, parseErr := url.Parse("https://" + rawURL); parseErr == nil {
-			return strings.ToLower(parsed.Hostname())
-		}
 	}
 	return strings.ToLower(u.Hostname())
 }
@@ -1986,16 +2044,21 @@ func browserProfileReadyMatches(dest, source string) bool {
 	return browserProfileFreshness(source).UnixNano() <= marker.SourceFreshness
 }
 
-func browserProfileSeedSource(worker, browserPath string) string {
+func browserProfileSeedSource(worker, browserPath string) (string, error) {
 	machine := defaultBrowserUserDataSource(browserPath)
 	if browserProfileSourceExists(machine) {
-		return machine
+		return machine, nil
 	}
 	verified := verifiedBrowserProfileDir(worker)
-	if _, err := os.Stat(filepath.Join(verified, ".profile-ready")); err == nil {
-		return verified
+	if err := recoverBrowserProfileSwap(verified); err != nil {
+		return "", err
 	}
-	return machine
+	if _, err := os.Stat(filepath.Join(verified, ".profile-ready")); err == nil {
+		return verified, nil
+	} else if !os.IsNotExist(err) {
+		return "", err
+	}
+	return "", nil
 }
 
 var browserProfileOperationMu sync.Mutex
@@ -2065,8 +2128,12 @@ func cloneBrowserProfileTree(src, dst string) error {
 	if src == "" {
 		return nil
 	}
-	if info, err := os.Stat(src); err != nil || !info.IsDir() {
-		return nil
+	info, err := os.Stat(src)
+	if err != nil {
+		return fmt.Errorf("read browser profile source %q: %w", src, err)
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("browser profile source is not a directory: %q", src)
 	}
 
 	if err := filepath.Walk(src, func(path string, info os.FileInfo, walkErr error) error {
@@ -2147,12 +2214,30 @@ func copyBrowserProfileFile(src, dst string, mode os.FileMode) error {
 }
 
 func cloneBrowserProfileTreeAtomic(src, dst string) error {
+	return replaceBrowserProfileTree(src, dst, os.Rename)
+}
+
+func replaceBrowserProfileTree(src, dst string, rename func(string, string) error) error {
 	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 		return err
 	}
-	staging := fmt.Sprintf("%s.staging-%d-%d", dst, os.Getpid(), time.Now().UnixNano())
-	_ = os.RemoveAll(staging)
-	defer os.RemoveAll(staging)
+	if err := recoverBrowserProfileSwap(dst); err != nil {
+		return err
+	}
+	transaction, err := os.MkdirTemp(filepath.Dir(dst), browserProfileSwapPrefix(dst)+"*")
+	if err != nil {
+		return err
+	}
+	staging := filepath.Join(transaction, "next")
+	backup := filepath.Join(transaction, "previous")
+	keep := false
+	defer func() {
+		if !keep {
+			if err := os.RemoveAll(transaction); err != nil {
+				log.Printf("browser profile staging cleanup failed: %v", err)
+			}
+		}
+	}()
 	if err := cloneBrowserProfileTree(src, staging); err != nil {
 		return err
 	}
@@ -2166,11 +2251,9 @@ func cloneBrowserProfileTreeAtomic(src, dst string) error {
 	if err := os.WriteFile(filepath.Join(staging, ".profile-ready"), append(marker, '\n'), 0o644); err != nil {
 		return err
 	}
-	if err := os.RemoveAll(dst); err != nil {
-		return err
-	}
-	if err := os.Rename(staging, dst); err != nil {
-		return err
+	keep, err = swapChromiumDir(dst, staging, backup, rename)
+	if err != nil {
+		return fmt.Errorf("replace browser profile %q: %w", dst, err)
 	}
 	return nil
 }
@@ -2184,13 +2267,20 @@ func ensureTaskBrowserProfile(taskID int, worker, purpose, browserPath, sourceOv
 		purpose = "content"
 	}
 	dest := taskBrowserProfileDir(worker, taskID, purpose)
+	if err := recoverBrowserProfileSwap(dest); err != nil {
+		return "", err
+	}
+	source := strings.TrimSpace(sourceOverride)
+	if source == "" && purpose == "content" {
+		var err error
+		source, err = browserProfileSeedSource(worker, browserPath)
+		if err != nil {
+			return "", err
+		}
+	}
 	if !force {
 		if _, err := os.Stat(filepath.Join(dest, ".profile-ready")); err == nil {
-			preferred := strings.TrimSpace(sourceOverride)
-			if preferred == "" && purpose == "content" {
-				preferred = browserProfileSeedSource(worker, browserPath)
-			}
-			if preferred == "" || browserProfileReadyMatches(dest, preferred) {
+			if source == "" || browserProfileReadyMatches(dest, source) {
 				if err := discardBrowserSessionRestore(dest); err != nil {
 					return "", fmt.Errorf("discard browser session restore: %w", err)
 				}
@@ -2198,12 +2288,9 @@ func ensureTaskBrowserProfile(taskID int, worker, purpose, browserPath, sourceOv
 			}
 		}
 	}
-	source := strings.TrimSpace(sourceOverride)
-	if source == "" {
-		if purpose == "content" {
-			source = browserProfileSeedSource(worker, browserPath)
-		} else {
-			source = defaultBrowserUserDataSource(browserPath)
+	if source == "" && purpose != "content" {
+		if candidate := defaultBrowserUserDataSource(browserPath); browserProfileSourceExists(candidate) {
+			source = candidate
 		}
 	}
 	if source == "" {
@@ -2477,10 +2564,8 @@ func bundledChromiumPath() string {
 		resourcePath("runtime", "chromium", "chrome"),
 	}
 	for _, candidate := range candidates {
-		if candidate != "" {
-			if _, err := os.Stat(candidate); err == nil {
-				return candidate
-			}
+		if candidate != "" && isRegularChromiumFile(candidate) {
+			return candidate
 		}
 	}
 	return ""

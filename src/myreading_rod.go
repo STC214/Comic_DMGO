@@ -27,6 +27,7 @@ type rodMyreadingBrowser struct {
 	browser       *rod.Browser
 	page          *rod.Page
 	process       *manualChromiumProcess
+	cancelEvents  context.CancelFunc
 	close         sync.Once
 	adblockPaused atomic.Bool
 	adblockHits   atomic.Uint64
@@ -103,8 +104,15 @@ func newRodMyreadingBrowser(bin, profile string, headless bool, proxy string) (m
 	// Rod otherwise injects its 1280x800 laptop device emulation even into an
 	// already-open headed window. Clear it so layout, UA and viewport are the
 	// native Chromium values.
-	b := rod.New().NoDefaultDevice().ControlURL(process.control).Timeout(90 * time.Second)
+	// Rod's event dispatcher inherits the context used by Connect. A deadline
+	// on that context would also stop delivering intercepted requests while a
+	// long-running download is still active. Limit attachment only.
+	eventCtx, cancelEvents := context.WithCancel(context.Background())
+	startup := time.AfterFunc(90*time.Second, cancelEvents)
+	b := rod.New().NoDefaultDevice().ControlURL(process.control).Context(eventCtx)
 	if err = b.Connect(); err != nil {
+		startup.Stop()
+		cancelEvents()
 		process.Close()
 		return nil, err
 	}
@@ -127,12 +135,19 @@ func newRodMyreadingBrowser(bin, profile string, headless bool, proxy string) (m
 			}
 		}
 	}
-	if err != nil {
-		b.Close()
+	attachedInTime := startup.Stop()
+	if err != nil || !attachedInTime {
+		closeCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		_ = b.Context(closeCtx).Close()
+		cancel()
+		cancelEvents()
 		process.Close()
+		if err == nil {
+			err = context.DeadlineExceeded
+		}
 		return nil, err
 	}
-	return &rodMyreadingBrowser{browser: b, page: p, process: process}, nil
+	return &rodMyreadingBrowser{browser: b, page: p, process: process, cancelEvents: cancelEvents}, nil
 }
 
 func startManualChromium(bin, profile string, headless bool, proxy string) (*manualChromiumProcess, error) {
@@ -346,15 +361,19 @@ func (b *rodMyreadingBrowser) Snapshot(ctx context.Context, target string) (myre
 	if b.page == nil {
 		return myreadingSnapshot{}, errBrowserClosed
 	}
-	p := b.page.Context(ctx).Timeout(180 * time.Second)
+	p := b.page.Context(ctx)
+	if _, ok := ctx.Deadline(); !ok {
+		p = p.Timeout(180 * time.Second)
+		defer p.CancelTimeout()
+	}
 	b.adblockHost.set(target)
 	if err := p.Navigate(target); err != nil {
-		return myreadingSnapshot{}, err
+		return myreadingSnapshot{}, fmt.Errorf("Rod navigate: %w", err)
 	}
 	_ = p.WaitLoad()
 	first, err := b.currentSnapshot(p)
 	if err != nil {
-		return myreadingSnapshot{}, err
+		return myreadingSnapshot{}, fmt.Errorf("Rod initial DOM snapshot: %w", err)
 	}
 	if first.Verification || isMyreadingVerificationSnapshot(first) {
 		return first, nil
@@ -382,6 +401,7 @@ func (b *rodMyreadingBrowser) Resource(ctx context.Context, rawURL string, trans
 	var requestID proto.NetworkRequestID
 	var resourceBytes atomic.Int64
 	var resourceComplete atomic.Bool
+	var fullResponse atomic.Bool
 	eventsDone := make(chan struct{})
 	eventPage, stopEvents := p.WithCancel()
 	waitEvents := eventPage.EachEvent(
@@ -389,6 +409,19 @@ func (b *rodMyreadingBrowser) Resource(ctx context.Context, rawURL string, trans
 			if e.Request != nil && e.Request.URL == rawURL {
 				requestID = e.RequestID
 			}
+		},
+		func(e *proto.NetworkResponseReceived) {
+			if requestID == "" || e.RequestID != requestID || e.Response == nil {
+				return
+			}
+			hasRange := false
+			for key := range e.Response.Headers {
+				if strings.EqualFold(key, "Content-Range") {
+					hasRange = true
+					break
+				}
+			}
+			fullResponse.Store(validateMyreadingImageResponse(e.Response.Status, hasRange) == nil)
 		},
 		func(e *proto.NetworkDataReceived) {
 			if requestID != "" && e.RequestID == requestID {
@@ -461,6 +494,9 @@ func (b *rodMyreadingBrowser) Resource(ctx context.Context, rawURL string, trans
 		}
 		return nil, "", fmt.Errorf("%s", message)
 	}
+	if !fullResponse.Load() {
+		return nil, "", fmt.Errorf("browser did not report a full image response")
+	}
 	if !resourceComplete.Load() || resourceBytes.Load() <= 0 {
 		return nil, "", fmt.Errorf("browser did not report a complete image size")
 	}
@@ -509,11 +545,16 @@ func (b *rodMyreadingBrowser) Close() {
 		return
 	}
 	b.close.Do(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		if b.cancelEvents != nil {
+			defer b.cancelEvents()
+		}
 		if b.page != nil {
-			_ = b.page.Close()
+			_ = b.page.Context(ctx).Close()
 		}
 		if b.browser != nil {
-			_ = b.browser.Close()
+			_ = b.browser.Context(ctx).Close()
 		}
 		if b.process != nil {
 			b.process.Close()

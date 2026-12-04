@@ -42,6 +42,10 @@ Windows 漫画下载器。目前 `myreadingmanga` 下载链路由 Go 实现，�
 
 将 `engine` 设为 `rod` 或 `playwright`。环境变量 `MYREADING_ENGINE` 可临时覆盖该值。
 
+`proxy` 同时用于浏览器和图片的 HTTP 回退。回退支持单个 HTTP、HTTPS、SOCKS5 代理地址（可简写为 `主机:端口`），以及显式直连 `direct://`。留空保留默认行为。不受支持的显式代理配置会阻止 HTTP 回退，不会自动改成直连。
+
+`pageTimeoutSeconds` 限制每次阅读页采集（导航和图片地址加载），不是单张图片的下载时限。任务总时限仍按 `pageTimeoutSeconds × maxPages` 计算。
+
 浏览器选择优先级：
 
 1. 程序目录下的 `runtime\chromium\chrome.exe`。

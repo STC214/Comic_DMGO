@@ -4,9 +4,9 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
-	"image"
 	"image/color"
 	"log"
 	"os"
@@ -729,9 +729,7 @@ type taskCardItem struct {
 	progress        *widget.ProgressBar
 	root            fyne.CanvasObject
 
-	lastTaskID         int
-	lastThumbnailPath  string
-	lastThumbnailShown bool
+	lastThumbnailDigest [sha256.Size]byte
 }
 
 type taskCardBodyLayout struct{}
@@ -831,7 +829,8 @@ func (c *taskCardItem) CreateRenderer() fyne.WidgetRenderer {
 	// same column for cards with and without a cover.
 	coverSize := fyne.NewSize(84, 84)
 	c.thumbBg.SetMinSize(coverSize)
-	c.thumbImage = canvas.NewImageFromImage(image.NewRGBA(image.Rect(0, 0, 1, 1)))
+	c.thumbImage = &canvas.Image{}
+	c.lastThumbnailDigest = [sha256.Size]byte{}
 	c.thumbImage.FillMode = canvas.ImageFillContain
 	c.thumbImage.SetMinSize(coverSize)
 	c.thumbText = canvas.NewText("无封面", color.NRGBA{R: 190, G: 197, B: 206, A: 255})
@@ -898,9 +897,7 @@ func (c *taskCardItem) refreshContent() {
 	}
 	task := c.task()
 	if task == nil || task.ID <= 0 {
-		c.lastTaskID = 0
-		c.lastThumbnailPath = ""
-		c.lastThumbnailShown = false
+		c.refreshThumbnail("")
 		if c.bg != nil {
 			c.bg.FillColor = color.NRGBA{R: 27, G: 30, B: 35, A: 255}
 			c.bg.Refresh()
@@ -910,11 +907,6 @@ func (c *taskCardItem) refreshContent() {
 			c.accent.Refresh()
 		}
 		return
-	}
-	if c.lastTaskID != task.ID {
-		c.lastTaskID = task.ID
-		c.lastThumbnailPath = ""
-		c.lastThumbnailShown = false
 	}
 	selected := c.ui.taskSelected(task.ID)
 	statusAccent := taskStatusAccentColor(task)
@@ -964,34 +956,7 @@ func (c *taskCardItem) refreshContent() {
 		} else {
 			c.thumbText.Color = color.NRGBA{R: 190, G: 197, B: 206, A: 255}
 		}
-		if c.thumbImage != nil {
-			thumbPath := resolveTaskAssetPath(task.ThumbnailPath)
-			if thumbPath != c.lastThumbnailPath {
-				c.lastThumbnailPath = thumbPath
-				c.lastThumbnailShown = false
-			}
-			if thumbPath != "" {
-				if !c.lastThumbnailShown {
-					if info, err := os.Stat(thumbPath); err == nil && !info.IsDir() {
-						c.lastThumbnailShown = true
-						c.thumbImage.File = thumbPath
-						c.thumbImage.Image = nil
-						c.thumbImage.Resource = nil
-					}
-				}
-				if c.lastThumbnailShown {
-					c.thumbImage.Show()
-					c.thumbImage.Refresh()
-					c.thumbText.Hide()
-				} else {
-					c.thumbImage.Hide()
-					c.thumbText.Show()
-				}
-			} else {
-				c.thumbImage.Hide()
-				c.thumbText.Show()
-			}
-		}
+		c.refreshThumbnail(resolveTaskAssetPath(task.ThumbnailPath))
 		c.thumbText.Refresh()
 	}
 	if c.title != nil {
@@ -1005,6 +970,30 @@ func (c *taskCardItem) refreshContent() {
 	if c.progress != nil {
 		c.progress.SetValue(normalizedTaskPercent(task.Percent))
 		c.progress.Refresh()
+	}
+}
+
+func (c *taskCardItem) refreshThumbnail(path string) {
+	if c.thumbImage == nil || c.thumbText == nil {
+		return
+	}
+	data, err := readStaticThumbnailSource(path)
+	if err != nil {
+		c.thumbImage.Image = nil
+		c.lastThumbnailDigest = [sha256.Size]byte{}
+	} else if digest := sha256.Sum256(data); digest != c.lastThumbnailDigest {
+		// Compare the bytes that will be rendered, not metadata which a
+		// restore or in-place replacement can preserve.
+		c.thumbImage.Image, _ = decodeStaticThumbnailBytes(data)
+		c.lastThumbnailDigest = digest
+	}
+	if c.thumbImage.Image != nil {
+		c.thumbImage.Show()
+		c.thumbImage.Refresh()
+		c.thumbText.Hide()
+	} else {
+		c.thumbImage.Hide()
+		c.thumbText.Show()
 	}
 }
 
@@ -1748,6 +1737,7 @@ func (ui *fyneUI) refresh() {
 		return
 	}
 	snapshot := ui.manager.Snapshot()
+	stateChanged := !samePersistedTaskSnapshot(ui.snapshot, snapshot)
 	ui.snapshot = snapshot
 	ui.applySnapshot(snapshot)
 	ui.handleAutoRetry(snapshot)
@@ -1755,7 +1745,25 @@ func (ui *fyneUI) refresh() {
 	ui.refreshAdblock(snapshot)
 	ui.refreshSummaryMulti(snapshot)
 	ui.refreshTaskButtonsMulti()
-	ui.requestPersist()
+	if stateChanged {
+		ui.requestPersist()
+	}
+}
+
+func samePersistedTaskSnapshot(a, b AppState) bool {
+	if a.NextID != b.NextID || a.Concurrency != b.Concurrency || len(a.Tasks) != len(b.Tasks) {
+		return false
+	}
+	for i, left := range a.Tasks {
+		right := b.Tasks[i]
+		if left == right {
+			continue
+		}
+		if left == nil || right == nil || *left != *right {
+			return false
+		}
+	}
+	return true
 }
 
 func (ui *fyneUI) handleAutoRetry(snapshot AppState) {
@@ -1919,13 +1927,6 @@ func (ui *fyneUI) captureWindowPlacement() persistedWindowPlacement {
 		)
 		return persistedWindowPlacement{}
 	}
-	log.Printf("window placement captured showCmd=%d rect=%d,%d,%d,%d",
-		result.ShowCmd,
-		result.NormalPosition.Left,
-		result.NormalPosition.Top,
-		result.NormalPosition.Right,
-		result.NormalPosition.Bottom,
-	)
 	return result
 }
 

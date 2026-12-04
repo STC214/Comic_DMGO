@@ -18,6 +18,21 @@ func TestAuditNativeCorruptStatePreserved(t *testing.T) {
 	if binary == "" {
 		t.Skip("set COMIC_CAPTION_SMOKE_EXE for native persistence regression")
 	}
+	for name, raw := range map[string]string{
+		"truncated":     `{"tasks":[{"id":42,"title":"recoverable fixture"},`,
+		"future":        `{"version":999,"tasks":[],"futureArchive":{"recoverable":"new-format-only"}}`,
+		"null":          `null`,
+		"foreign":       `{"futureArchive":{"recoverable":"no version field"}}`,
+		"duplicate":     `{"tasks":[{"id":42,"title":"first fixture"},{"id":42,"title":"second fixture"}]}`,
+		"unicode_keys":  `{"version":5,"tasks":[{"id":42,"title":"keep original"}],"taſks":[]}`,
+		"missing_tasks": `{"version":5,"legacyTasks":[{"id":42,"title":"preserve original"}]}`,
+	} {
+		t.Run(name, func(t *testing.T) { assertNativeStatePreserved(t, binary, []byte(raw)) })
+	}
+}
+
+func assertNativeStatePreserved(t *testing.T, binary string, original []byte) {
+	t.Helper()
 	root := t.TempDir()
 	for _, dir := range []string{"runtime", "workers"} {
 		if err := os.Mkdir(filepath.Join(root, dir), 0755); err != nil {
@@ -33,7 +48,6 @@ func TestAuditNativeCorruptStatePreserved(t *testing.T) {
 		t.Fatal(err)
 	}
 	path := filepath.Join(root, "runtime", "comic_downloader_state.json")
-	original := []byte(`{"tasks":[{"id":42,"title":"recoverable fixture"},`)
 	if err = os.WriteFile(path, original, 0600); err != nil {
 		t.Fatal(err)
 	}

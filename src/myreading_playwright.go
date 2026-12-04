@@ -4,11 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	playwright "github.com/mxschmitt/playwright-go"
 )
@@ -21,6 +23,7 @@ type playwrightMyreadingBrowser struct {
 	cdp           playwright.CDPSession
 	process       *manualChromiumProcess
 	close         sync.Once
+	interrupted   atomic.Bool
 	adblockPaused atomic.Bool
 	adblockHits   atomic.Uint64
 	adblockHost   adblockPageHost
@@ -63,23 +66,24 @@ func newPlaywrightMyreadingBrowser(bin, profile string, headless bool, proxy str
 		pw.Stop()
 		return nil, err
 	}
-	contexts := browser.Contexts()
-	if len(contexts) == 0 {
-		_ = browser.Close()
-		process.Close()
-		pw.Stop()
-		return nil, fmt.Errorf("manual Chromium opened without a browser context")
-	}
-	ctx := contexts[0]
-	pages := ctx.Pages()
+	var ctx playwright.BrowserContext
 	var page playwright.Page
-	if len(pages) > 0 {
-		page = pages[len(pages)-1]
-	} else {
+	ready, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := waitMyreadingInitialPage(ready, 50*time.Millisecond, func() bool {
+		for _, candidate := range browser.Contexts() {
+			pages := candidate.Pages()
+			if len(pages) != 0 {
+				ctx, page = candidate, pages[len(pages)-1]
+				return true
+			}
+		}
+		return false
+	}); err != nil {
 		_ = browser.Close()
 		process.Close()
 		pw.Stop()
-		return nil, fmt.Errorf("manual Chromium opened without a page")
+		return nil, fmt.Errorf("waiting for Chromium's initial page: %w", err)
 	}
 	cdp, err := ctx.NewCDPSession(page)
 	if err != nil {
@@ -89,6 +93,24 @@ func newPlaywrightMyreadingBrowser(bin, profile string, headless bool, proxy str
 		return nil, fmt.Errorf("attach page CDP session: %w", err)
 	}
 	return &playwrightMyreadingBrowser{pw: pw, browser: browser, ctx: ctx, page: page, cdp: cdp, process: process}, nil
+}
+
+func waitMyreadingInitialPage(ctx context.Context, interval time.Duration, ready func() bool) error {
+	poll := time.NewTicker(interval)
+	defer poll.Stop()
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if ready() {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-poll.C:
+		}
+	}
 }
 
 func playwrightDriverReady(driver string) bool {
@@ -108,8 +130,28 @@ func (b *playwrightMyreadingBrowser) Snapshot(ctx context.Context, target string
 	if b.page == nil {
 		return myreadingSnapshot{}, errBrowserClosed
 	}
+	timeoutMS := float64(90000)
+	if deadline, ok := ctx.Deadline(); ok {
+		timeoutMS = math.Max(1, math.Ceil(float64(time.Until(deadline))/float64(time.Millisecond)))
+	}
+	// Go bindings have no context-aware Evaluate. Interrupt pending browser
+	// work on expiry by stopping only the Chromium instance owned by this task.
+	if b.process != nil && b.process.cmd != nil && b.process.cmd.Process != nil {
+		interrupt := func() {
+			if b.interrupted.CompareAndSwap(false, true) {
+				_ = b.process.cmd.Process.Kill()
+			}
+		}
+		stop := context.AfterFunc(ctx, interrupt)
+		defer func() {
+			stop()
+			if ctx.Err() != nil {
+				interrupt()
+			}
+		}()
+	}
 	b.adblockHost.set(target)
-	if _, err := b.page.Goto(target, playwright.PageGotoOptions{WaitUntil: playwright.WaitUntilStateDomcontentloaded, Timeout: playwright.Float(90000)}); err != nil {
+	if _, err := b.page.Goto(target, playwright.PageGotoOptions{WaitUntil: playwright.WaitUntilStateDomcontentloaded, Timeout: playwright.Float(timeoutMS)}); err != nil {
 		return myreadingSnapshot{}, err
 	}
 	b.adblockHost.set(b.page.URL())
@@ -222,6 +264,10 @@ func (b *playwrightMyreadingBrowser) Resource(ctx context.Context, rawURL string
 	if err != nil {
 		return nil, "", err
 	}
+	_, hasRange := response.Headers()["content-range"]
+	if err := validateMyreadingImageResponse(response.Status(), hasRange); err != nil {
+		return nil, "", err
+	}
 	encoded, _ := json.Marshal(value)
 	var result struct {
 		OK    bool   `json:"ok"`
@@ -271,15 +317,22 @@ func (b *playwrightMyreadingBrowser) Close() {
 		return
 	}
 	b.close.Do(func() {
-		if b.cdp != nil {
-			_ = b.cdp.Detach()
+		var stopOnce sync.Once
+		stopDriver := func() {
+			stopOnce.Do(func() {
+				if b.pw != nil {
+					_ = b.pw.Stop()
+				}
+			})
 		}
-		if b.browser != nil {
+		// A disconnected browser can leave CDP requests waiting for a reply.
+		// Limit graceful shutdown and stop the owned driver to release them.
+		limit := time.AfterFunc(2*time.Second, stopDriver)
+		if !b.interrupted.Load() && b.browser != nil {
 			_ = b.browser.Close()
 		}
-		if b.pw != nil {
-			_ = b.pw.Stop()
-		}
+		limit.Stop()
+		stopDriver()
 		if b.process != nil {
 			b.process.Close()
 		}

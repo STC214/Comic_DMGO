@@ -98,23 +98,22 @@ func resolveChromiumExecutablePath(path string) string {
 	if path == "" {
 		return ""
 	}
-	if info, err := os.Stat(path); err == nil {
-		if info.IsDir() {
-			if resolved := resolveChromiumExecutableInDir(path); resolved != "" {
-				return resolved
-			}
-			return ""
-		}
-		if strings.EqualFold(filepath.Base(path), "chrome.exe") || strings.EqualFold(filepath.Base(path), "chrome") || strings.EqualFold(filepath.Base(path), "Chrome.exe") {
-			return path
-		}
+	info, err := os.Stat(path)
+	if err != nil {
+		return ""
 	}
-	if filepath.Ext(path) == ".exe" {
-		if _, err := os.Stat(path); err == nil {
-			return path
-		}
+	if info.IsDir() {
+		return resolveChromiumExecutableInDir(path)
+	}
+	if info.Mode().IsRegular() && (strings.EqualFold(filepath.Base(path), "chrome") || strings.EqualFold(filepath.Ext(path), ".exe")) {
+		return path
 	}
 	return ""
+}
+
+func isRegularChromiumFile(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && info.Mode().IsRegular()
 }
 
 func resolveChromiumExecutableInDir(dir string) string {
@@ -128,22 +127,23 @@ func resolveChromiumExecutableInDir(dir string) string {
 		"chrome",
 	} {
 		candidate := filepath.Join(dir, relative)
-		if _, err := os.Stat(candidate); err == nil {
+		if isRegularChromiumFile(candidate) {
 			return candidate
 		}
 	}
 
 	found := ""
 	_ = filepath.WalkDir(dir, func(path string, d os.DirEntry, err error) error {
-		if err != nil || found != "" {
+		if err != nil {
 			return nil
 		}
 		if d == nil || d.IsDir() {
 			return nil
 		}
 		name := strings.ToLower(d.Name())
-		if name == "chrome.exe" || name == "chrome" {
+		if (name == "chrome.exe" || name == "chrome") && isRegularChromiumFile(path) {
 			found = path
+			return filepath.SkipAll
 		}
 		return nil
 	})
@@ -288,26 +288,32 @@ func chromiumSnapshotRevision(mirrors []string) (string, error) {
 		if err != nil {
 			continue
 		}
-		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		if !isCompleteChromiumResponse(resp) {
 			_ = resp.Body.Close()
 			continue
 		}
-		body, readErr := io.ReadAll(resp.Body)
+		const maxRevisionBody = 64
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxRevisionBody+1))
 		_ = resp.Body.Close()
-		if readErr != nil {
+		if readErr != nil || len(body) > maxRevisionBody {
 			continue
 		}
 		revision := strings.TrimSpace(string(body))
-		if revision != "" {
+		if revision != "" && len(revision) <= 20 && strings.IndexFunc(revision, func(r rune) bool { return r < '0' || r > '9' }) < 0 {
 			return revision, nil
 		}
 	}
 	return "", errors.New("unable to resolve chromium revision from mirrors")
 }
 
+func isCompleteChromiumResponse(resp *http.Response) bool {
+	return resp.StatusCode == http.StatusOK && len(resp.Header.Values("Content-Range")) == 0
+}
+
 func chromiumSnapshotDownload(zipPath string, mirrors []string, revision string) error {
 	client := &http.Client{Timeout: 30 * time.Minute}
 	rel := fmt.Sprintf("/Win_x64/%s/chrome-win.zip", revision)
+	var validationErr error
 	for i, mirror := range mirrors {
 		mirror = strings.TrimRight(strings.TrimSpace(mirror), "/")
 		if mirror == "" {
@@ -328,7 +334,7 @@ func chromiumSnapshotDownload(zipPath string, mirrors []string, revision string)
 		if err != nil {
 			continue
 		}
-		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		if !isCompleteChromiumResponse(resp) {
 			_ = resp.Body.Close()
 			continue
 		}
@@ -349,13 +355,56 @@ func chromiumSnapshotDownload(zipPath string, mirrors []string, revision string)
 			_ = os.Remove(tmpPath)
 			return closeErr
 		}
+		if err := validateChromiumSnapshotZip(tmpPath); err != nil {
+			validationErr = err
+			_ = os.Remove(tmpPath)
+			continue
+		}
 		if err := os.Rename(tmpPath, zipPath); err != nil {
 			_ = os.Remove(tmpPath)
 			return err
 		}
 		return nil
 	}
+	if validationErr != nil {
+		return fmt.Errorf("failed to download a valid chromium package from mirrors: %w", validationErr)
+	}
 	return errors.New("failed to download chromium package from mirrors")
+}
+
+func validateChromiumSnapshotZip(path string) error {
+	reader, err := zip.OpenReader(path)
+	if err != nil {
+		return err
+	}
+	defer reader.Close()
+	found := false
+	for _, entry := range reader.File {
+		if entry.Mode().IsRegular() && strings.EqualFold(filepath.Base(entry.Name), "chrome.exe") {
+			found = true
+			break
+		}
+	}
+	if !found {
+		return errors.New("downloaded zip does not contain a Chromium executable candidate")
+	}
+	// A readable central directory does not prove the entries are intact.
+	// Consume each entry to EOF so archive/zip checks its size and CRC.
+	for _, entry := range reader.File {
+		if entry.FileInfo().IsDir() {
+			continue
+		}
+		body, err := entry.Open()
+		if err != nil {
+			return err
+		}
+		_, readErr := io.Copy(io.Discard, body)
+		closeErr := body.Close()
+		if err := errors.Join(readErr, closeErr); err != nil {
+			return fmt.Errorf("read chromium archive entry %q: %w", entry.Name, err)
+		}
+	}
+	return nil
 }
 
 func unzipToDir(zipPath, dstDir string) error {
@@ -421,7 +470,7 @@ func chromiumPackageRoot(extractRoot string) (string, error) {
 		filepath.Join(extractRoot, "chrome-win64"),
 	}
 	for _, candidate := range candidates {
-		if _, err := os.Stat(filepath.Join(candidate, "chrome.exe")); err == nil {
+		if isRegularChromiumFile(filepath.Join(candidate, "chrome.exe")) {
 			return candidate, nil
 		}
 	}
@@ -433,7 +482,7 @@ func chromiumPackageRoot(extractRoot string) (string, error) {
 		if d == nil || d.IsDir() {
 			return nil
 		}
-		if strings.EqualFold(d.Name(), "chrome.exe") {
+		if strings.EqualFold(d.Name(), "chrome.exe") && isRegularChromiumFile(path) {
 			found = filepath.Dir(path)
 		}
 		return nil

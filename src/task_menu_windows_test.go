@@ -70,6 +70,7 @@ func TestTaskMenuNative(t *testing.T) {
 		t.Fatal("cannot get initial window bounds")
 	}
 	// This is inside the first synthetic task card, expressed in physical pixels.
+	scale = captionSmokeActualScale(t, root)
 	pos := captionMessagePoint(px(120), px(238))
 	open := func() {
 		win.PostMessage(hwnd, win.WM_MOUSEMOVE, 0, pos)

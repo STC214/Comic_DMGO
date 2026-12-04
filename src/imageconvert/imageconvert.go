@@ -92,11 +92,25 @@ func EncodeToJPG(img image.Image, opts ...Options) ([]byte, error) {
 }
 
 func IsSupportedExtension(path string) bool {
-	switch strings.ToLower(filepath.Ext(path)) {
-	case ".jpg", ".jpeg", ".png", ".gif", ".webp", ".avif", ".avifs", ".bmp", ".tif", ".tiff":
-		return true
+	return CanonicalImageExtension(filepath.Ext(path)) != ""
+}
+
+// CanonicalImageExtension recognizes both current extensions and historical
+// spellings retained in download records and library directories.
+func CanonicalImageExtension(ext string) string {
+	switch strings.ToLower(strings.TrimSpace(ext)) {
+	case ".jpg", ".jpeg", ".jpe", ".jfif":
+		return ".jpg"
+	case ".png", ".gif", ".webp":
+		return strings.ToLower(strings.TrimSpace(ext))
+	case ".avif", ".avifs":
+		return ".avif"
+	case ".bmp", ".dib":
+		return ".bmp"
+	case ".tif", ".tiff":
+		return ".tiff"
 	default:
-		return false
+		return ""
 	}
 }
 

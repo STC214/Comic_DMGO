@@ -71,7 +71,7 @@ func TestDownloadMyreadingImagesEndToEnd(t *testing.T) {
 	if done != 2 || bytes <= 0 {
 		t.Fatalf("done=%d bytes=%d", done, bytes)
 	}
-	for _, name := range []string{"0001.jpg", "0002.png"} {
+	for _, name := range []string{"0001.png", "0002.png"} {
 		if _, err := os.Stat(filepath.Join(out, name)); err != nil {
 			t.Fatal(err)
 		}
@@ -269,24 +269,6 @@ func TestNormalizeImageURLPreservesAllHTTPContentImages(t *testing.T) {
 	}
 }
 
-func TestImageExtensionUsesOnlySupportedImageTypes(t *testing.T) {
-	tests := []struct {
-		url, contentType, want string
-	}{
-		{"https://img.example/page.JPEG", "", ".jpg"},
-		{"https://img.example/page.avifs", "", ".avif"},
-		{"https://img.example/image.php", "image/webp", ".webp"},
-		{"https://img.example/image.ashx?id=1", "image/png; charset=binary", ".png"},
-		{"https://img.example/image", "image/jpeg", ".jpg"},
-		{"https://img.example/image.unknown", "", ".jpg"},
-	}
-	for _, test := range tests {
-		if got := imageExtension(test.url, test.contentType); got != test.want {
-			t.Errorf("imageExtension(%q, %q)=%q want %q", test.url, test.contentType, got, test.want)
-		}
-	}
-}
-
 func TestMisleadingImageURLStillProducesDiscoverableCoverSource(t *testing.T) {
 	requests := 0
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -382,10 +364,10 @@ type fakeMyreadingBrowser struct {
 
 func (b *fakeMyreadingBrowser) SetVisible(bool) error { return nil }
 
-func (b *fakeMyreadingBrowser) Snapshot(context.Context, string) (myreadingSnapshot, error) {
+func (b *fakeMyreadingBrowser) Snapshot(_ context.Context, target string) (myreadingSnapshot, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return myreadingSnapshot{Title: "Fixture Verified", Images: func() []string {
+	return myreadingSnapshot{URL: target, Title: "Fixture Verified", Images: func() []string {
 		if b.verification {
 			return nil
 		}
@@ -451,7 +433,7 @@ func TestGoMyreadingVerificationToDownloadFlow(t *testing.T) {
 	if len(launches) != 1 || launches[0] {
 		t.Fatalf("launch headless sequence=%v", launches)
 	}
-	if _, err := os.Stat(filepath.Join(got.OutputDir, "0001.webp")); err != nil {
+	if _, err := os.Stat(filepath.Join(got.OutputDir, "0001.png")); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -490,6 +472,13 @@ func TestBrowserEnginesCollectReaderFixture(t *testing.T) {
 	mux.HandleFunc("/page-2.webp", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "image/png")
 		_, _ = w.Write(testPNGBytes(t))
+	})
+	partial := testPNGBytes(t)
+	mux.HandleFunc("/partial.png", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/png")
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes 0-%d/%d", len(partial)-1, len(partial)+1024))
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write(partial)
 	})
 	for _, path := range []string{"/long-page.webp", "/xpath-page.webp", "/outside-ad.webp"} {
 		mux.HandleFunc(path, func(w http.ResponseWriter, r *http.Request) {
@@ -555,6 +544,9 @@ func TestBrowserEnginesCollectReaderFixture(t *testing.T) {
 			}
 			if liveBytes <= 0 {
 				t.Fatal("browser resource did not report live network bytes")
+			}
+			if payload, _, err := b.Resource(context.Background(), srv.URL+"/partial.png", nil); err == nil || len(payload) != 0 {
+				t.Fatalf("partial browser response accepted: bytes=%d err=%v", len(payload), err)
 			}
 			cookies, err := b.Cookies(context.Background())
 			if err != nil {

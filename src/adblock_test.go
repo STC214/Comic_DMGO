@@ -184,6 +184,17 @@ func TestAdblockBrowserRequests(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer b.Close()
+			if rodBrowser, ok := b.(*rodMyreadingBrowser); ok {
+				eventCtx := rodBrowser.browser.GetContext()
+				if _, hasStartupDeadline := eventCtx.Deadline(); hasStartupDeadline {
+					t.Fatal("Rod request event stream inherits a startup deadline")
+				}
+				t.Cleanup(func() {
+					if eventCtx.Err() == nil {
+						t.Error("Rod request event stream leaked after Close")
+					}
+				})
+			}
 			ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
 			defer cancel()
 			// Simulate a false positive in the provider's list for the reader host.

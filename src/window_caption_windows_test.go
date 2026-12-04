@@ -184,6 +184,7 @@ func TestCaptionNativeWindow(t *testing.T) {
 	hwnd := findCaptionSmokeWindow(t, app, root, "native window caption enabled")
 	// Cross a paint/layout cycle so the GLFW canvas has applied FYNE_SCALE.
 	time.Sleep(300 * time.Millisecond)
+	scale = captionSmokeActualScale(t, root)
 	height := int32(math.Ceil(captionHeight * scale))
 	assertStartupWorkArea(t, hwnd)
 	assertNativeCaption(t, hwnd, height, scale)
@@ -341,6 +342,26 @@ func closeCaptionSmoke(t *testing.T, hwnd win.HWND, app windows.ProcessInformati
 	t.Helper()
 	win.PostMessage(hwnd, win.WM_SYSCOMMAND, win.SC_CLOSE, 0)
 	waitForCaptionClose(t, app)
+}
+
+func captionSmokeActualScale(t *testing.T, root string) float64 {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(root, "logs", "comic_downloader.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const marker = "native window caption enabled scale="
+	for _, line := range strings.Split(string(raw), "\n") {
+		if _, value, ok := strings.Cut(line, marker); ok {
+			scale, err := strconv.ParseFloat(strings.TrimSpace(value), 64)
+			if err == nil && scale > 0 && !math.IsInf(scale, 0) {
+				return scale
+			}
+			break
+		}
+	}
+	t.Fatal("candidate did not report a valid canvas scale")
+	return 0
 }
 
 func waitForCaptionClose(t *testing.T, app windows.ProcessInformation) {

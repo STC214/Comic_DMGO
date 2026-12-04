@@ -211,6 +211,11 @@ func (s *adblockStore) refresh(ctx context.Context, client *http.Client, source 
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("rule source HTTP %d", resp.StatusCode)
 	}
+	// A syntactically valid prefix is not a complete ruleset. Preserve the
+	// last good cache if an intermediary sends a ranged body with status 200.
+	if len(resp.Header.Values("Content-Range")) != 0 {
+		return errors.New("rule source returned a partial response")
+	}
 	rules, raw, err := readAdblockRules(resp.Body)
 	if err != nil {
 		return err
