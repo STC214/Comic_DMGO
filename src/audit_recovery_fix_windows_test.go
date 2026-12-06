@@ -55,6 +55,68 @@ func TestRecoveryFixRestoresProfileAfterSwapInterruption(t *testing.T) {
 	t.Log("known older backup restored before seeding the next task")
 }
 
+func TestInvalidProfileMarkerPreservesExistingProfile(t *testing.T) {
+	for _, tc := range []struct {
+		name, phase, marker string
+	}{
+		{"duplicate backup fields", "backup", `{"source":"first","SOURCE":"second"}`},
+		{"truncated verified marker", "verified", `{"source":`},
+		{"oversized verified marker", "verified", `{"source":"` + strings.Repeat("x", 256<<10) + `"}`},
+		{"empty task marker", "task", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			if err := os.Mkdir(filepath.Join(root, "workers"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			t.Chdir(root)
+			t.Setenv("LOCALAPPDATA", t.TempDir())
+			const worker, taskID = "profile-marker-audit", 51
+			verified := verifiedBrowserProfileDir(worker)
+			task := taskBrowserProfileDir(worker, taskID, "content")
+			profile := verified
+			switch tc.phase {
+			case "backup":
+				profile = filepath.Join(filepath.Dir(verified), browserProfileSwapPrefix(verified)+"410", "previous")
+			case "task":
+				profile = task
+			}
+			if err := os.MkdirAll(profile, 0700); err != nil {
+				t.Fatal(err)
+			}
+			write := func(name, data string) {
+				t.Helper()
+				if err := os.WriteFile(filepath.Join(profile, name), []byte(data), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			write(".profile-ready", tc.marker)
+			write("Local State", "isolated profile data")
+			browser := filepath.Join(root, "chromium.exe")
+			got, err := ensureTaskBrowserProfile(taskID, worker, "content", browser, "", false)
+			if err == nil || got != "" {
+				t.Errorf("invalid %s marker accepted: path=%q err=%v", tc.phase, got, err)
+			}
+			for name, want := range map[string]string{".profile-ready": tc.marker, "Local State": "isolated profile data"} {
+				raw, err := os.ReadFile(filepath.Join(profile, name))
+				if err != nil || string(raw) != want {
+					t.Errorf("original %s not preserved: %v", name, err)
+				}
+			}
+			if profile != task {
+				if _, err := os.Stat(task); !os.IsNotExist(err) {
+					t.Errorf("invalid profile was used to seed a task: %v", err)
+				}
+			}
+			if tc.phase == "backup" {
+				if _, err := os.Stat(verified); !os.IsNotExist(err) {
+					t.Errorf("invalid backup was promoted: %v", err)
+				}
+			}
+		})
+	}
+}
+
 func TestRecoveryFixReplacesManagedUppercaseExtension(t *testing.T) {
 	out := t.TempDir()
 	recDir := filepath.Join(out, ".comic-pages")

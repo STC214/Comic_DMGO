@@ -381,7 +381,7 @@ func (ui *nativeUI) createControls() {
 
 	ui.urlEdit = ui.createEdit(12, 56, 980, 32, "")
 	ui.addBtn = ui.createButton(1000, 56, 120, 32, "添加任务", btnAddTask)
-	ui.clearBtn = ui.createButton(1126, 56, 120, 32, "清理缓存", btnClearDone)
+	ui.clearBtn = ui.createButton(1126, 56, 120, 32, "清理已完成", btnClearDone)
 
 	ui.taskList = ui.createListView(12, 102, 1234, 290)
 	ui.pauseBtn = ui.createButton(12, 402, 110, 30, "暂停", btnPauseTask)
@@ -1212,8 +1212,13 @@ func (ui *nativeUI) addTaskFromInput() {
 		setWindowText(ui.statusBar, "请输入任务网址")
 		return
 	}
+	route := prefilterSiteRoute(url)
+	if !route.ok {
+		setWindowText(ui.statusBar, "请输入有效的 MyReading 网址")
+		return
+	}
 	log.Printf("ui add task begin url=%s", url)
-	headless := defaultHeadlessForRoute(prefilterSiteRoute(url), url)
+	headless := defaultHeadlessForRoute(route, url)
 	task := ui.manager.AddTask(url, "", "", headless, false)
 	ui.selectedTaskID = task.ID
 	log.Printf("ui add task id=%d url=%s", task.ID, task.URL)
@@ -1505,7 +1510,7 @@ func (ui *nativeUI) buttonTextByID(id int32) string {
 	case btnAddTask:
 		return "添加任务"
 	case btnClearDone:
-		return "清理缓存"
+		return "清理已完成"
 	case btnPauseTask:
 		return "暂停"
 	case btnResumeTask:

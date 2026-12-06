@@ -185,6 +185,9 @@ func (b *LogBuffer) Snapshot() []string {
 type Manager struct {
 	mu                sync.Mutex
 	quitOnce          sync.Once
+	closeWorkersOnce  sync.Once
+	workerActions     sync.WaitGroup // Add under mu, only before stopping.
+	taskRuns          sync.WaitGroup // Scheduler registers each run under mu.
 	nextID            int
 	concurrency       int
 	running           int
@@ -193,8 +196,7 @@ type Manager struct {
 	stopping          bool
 	tasks             map[int]*Task
 	order             []int
-	queue             chan int
-	pending           []int
+	pending           []int // registered under mu; wake is only a scheduler notification
 	activeWorkers     map[int]activeTaskWorker
 	stopped           chan struct{}
 	wake              chan struct{}
@@ -205,7 +207,6 @@ func NewManager() *Manager {
 		nextID:            1,
 		concurrency:       1,
 		tasks:             make(map[int]*Task),
-		queue:             make(chan int, 256),
 		pending:           make([]int, 0, 32),
 		activeWorkers:     make(map[int]activeTaskWorker),
 		runningIDs:        make(map[int]bool),
@@ -248,10 +249,13 @@ func (m *Manager) RestoreFromPersistedState(state *persistedAppState) {
 		switch copyTask.State {
 		case TaskQueued, TaskRunning, TaskWaitingVerification:
 			copyTask.State = TaskPaused
+			copyTask.SpeedText = ""
 			if copyTask.Detail == "" || strings.EqualFold(copyTask.Detail, "queued") || strings.EqualFold(copyTask.Detail, "starting task") {
 				copyTask.Detail = "restored after restart"
 			}
-		case TaskPaused, TaskDone, TaskError:
+		case TaskPaused:
+			copyTask.SpeedText = ""
+		case TaskDone, TaskError:
 			// Known inactive states already survive a restart as-is.
 		default:
 			// Preserve a recoverable task from older or edited histories but
@@ -299,9 +303,16 @@ func nextFreeTaskID(start int, used func(int) bool) int {
 	}
 }
 
+// Cleanup and progress callbacks still address an old task by ID after its
+// row has been removed from the library.
+func (m *Manager) taskIDReservedLocked(id int) bool {
+	_, present := m.tasks[id]
+	return present || m.runningIDs[id] || m.profileCleanupIDs[id] > 0
+}
+
 func (m *Manager) AddTask(url, title, downloadRoot string, headless bool, httpOnly bool) *Task {
 	m.mu.Lock()
-	inUse := func(id int) bool { return m.tasks[id] != nil }
+	inUse := m.taskIDReservedLocked
 	id := nextFreeTaskID(m.nextID, inUse)
 	now := time.Now()
 	worker := ""
@@ -328,6 +339,7 @@ func (m *Manager) AddTask(url, title, downloadRoot string, headless bool, httpOn
 	m.tasks[id] = task
 	m.nextID = nextFreeTaskID(id+1, inUse)
 	m.order = append([]int{id}, m.order...)
+	m.pending = append(m.pending, id)
 	added := *task
 	m.mu.Unlock()
 
@@ -337,11 +349,6 @@ func (m *Manager) AddTask(url, title, downloadRoot string, headless bool, httpOn
 		log.Printf("task queued id=%d url=%s worker=auto route=%s downloadRoot=%s headless=%v httpOnly=%v", id, added.URL, route.source, added.DownloadRoot, added.Headless, added.HttpOnly)
 	}
 	signalAppRefresh()
-	select {
-	case m.queue <- id:
-	default:
-		go func() { m.queue <- id }()
-	}
 	m.signalScheduler()
 	return &added
 }
@@ -488,7 +495,7 @@ func (m *Manager) ClearCompleted() {
 		if !ok {
 			continue
 		}
-		if task.State == TaskDone || task.State == TaskError {
+		if task.State == TaskDone {
 			continue
 		}
 		nextTasks[id] = task
@@ -519,11 +526,6 @@ func (m *Manager) ImportHistoryTasks(tasks []*Task) ImportHistoryResult {
 		}
 	}
 
-	usedIDs := make(map[int]bool, len(m.tasks)+len(tasks))
-	for id := range m.tasks {
-		usedIDs[id] = true
-	}
-
 	importedIDs := make([]int, 0, len(tasks))
 	now := time.Now()
 	for _, task := range tasks {
@@ -548,21 +550,16 @@ func (m *Manager) ImportHistoryTasks(tasks []*Task) ImportHistoryResult {
 			continue
 		}
 
-		isUsed := func(id int) bool { return usedIDs[id] }
-		if copyTask.ID <= 0 || copyTask.ID == math.MaxInt || isUsed(copyTask.ID) {
-			copyTask.ID = nextFreeTaskID(m.nextID, isUsed)
-		}
-		usedIDs[copyTask.ID] = true
-		if copyTask.ID >= m.nextID {
-			m.nextID = nextFreeTaskID(copyTask.ID+1, isUsed)
+		if copyTask.ID <= 0 || copyTask.ID == math.MaxInt || m.taskIDReservedLocked(copyTask.ID) {
+			copyTask.ID = nextFreeTaskID(m.nextID, m.taskIDReservedLocked)
 		}
 		if key != "" {
 			existingURLs[key] = true
 		}
 
 		copyTask.Title = cleanImportedHistoryText(copyTask.Title)
-		copyTask.DownloadRoot = cleanImportedHistoryText(copyTask.DownloadRoot)
-		copyTask.OutputDir = cleanImportedHistoryText(copyTask.OutputDir)
+		copyTask.DownloadRoot = strings.TrimSpace(copyTask.DownloadRoot)
+		copyTask.OutputDir = strings.TrimSpace(copyTask.OutputDir)
 		copyTask.Detail = cleanImportedHistoryText(copyTask.Detail)
 		copyTask.SpeedText = ""
 		copyTask.ThumbnailPath = strings.TrimSpace(copyTask.ThumbnailPath)
@@ -599,6 +596,9 @@ func (m *Manager) ImportHistoryTasks(tasks []*Task) ImportHistoryResult {
 		}
 
 		m.tasks[copyTask.ID] = &copyTask
+		if copyTask.ID >= m.nextID {
+			m.nextID = nextFreeTaskID(copyTask.ID+1, m.taskIDReservedLocked)
+		}
 		importedIDs = append(importedIDs, copyTask.ID)
 		result.Imported++
 	}
@@ -627,20 +627,34 @@ func cleanImportedHistoryText(text string) string {
 }
 
 func (m *Manager) CloseActiveWorkers() {
-	m.mu.Lock()
-	m.stopping = true
-	daemons := make([]activeTaskWorker, 0, len(m.activeWorkers))
-	for _, daemon := range m.activeWorkers {
-		daemons = append(daemons, daemon)
-	}
-	m.activeWorkers = make(map[int]activeTaskWorker)
-	m.mu.Unlock()
-	m.signalScheduler()
-	for _, daemon := range daemons {
-		if daemon != nil {
-			daemon.Close()
+	// Concurrent callers must wait for the same cleanup, not mistake an
+	// emptied registry for workers having finished closing.
+	m.closeWorkersOnce.Do(func() {
+		m.mu.Lock()
+		m.stopping = true
+		daemons := m.activeWorkers
+		m.activeWorkers = make(map[int]activeTaskWorker)
+		m.mu.Unlock()
+		m.signalScheduler()
+
+		// Close cancels a worker before waiting for its browser. Start all
+		// closes so a slow browser does not delay cancellation of others.
+		var closing sync.WaitGroup
+		for _, daemon := range daemons {
+			if daemon == nil {
+				continue
+			}
+			closing.Add(1)
+			go func(worker activeTaskWorker) {
+				defer closing.Done()
+				worker.Close()
+			}(daemon)
 		}
-	}
+		closing.Wait()
+		// A task action may already have taken ownership of a worker from
+		// the registry; its browser and profile still need to finish closing.
+		m.workerActions.Wait()
+	})
 }
 
 func (m *Manager) registerActiveWorker(id int, daemon activeTaskWorker) bool {
@@ -725,6 +739,7 @@ func (m *Manager) workerLoop() {
 		}
 		if id != 0 {
 			m.running++
+			m.taskRuns.Add(1)
 			m.mu.Unlock()
 			go m.runTaskAsync(id)
 			continue
@@ -734,12 +749,6 @@ func (m *Manager) workerLoop() {
 		select {
 		case <-m.stopped:
 			return
-		case taskID := <-m.queue:
-			m.mu.Lock()
-			if task, ok := m.tasks[taskID]; ok && task.State == TaskQueued && !slices.Contains(m.pending, taskID) {
-				m.pending = append(m.pending, taskID)
-			}
-			m.mu.Unlock()
 		case <-m.wake:
 		}
 	}
@@ -770,6 +779,7 @@ func (m *Manager) claimTaskLocked() int {
 }
 
 func (m *Manager) runTaskAsync(id int) {
+	defer m.taskRuns.Done()
 	defer func() {
 		m.mu.Lock()
 		delete(m.runningIDs, id)
@@ -881,6 +891,10 @@ func (m *Manager) taskCopy(id int) (Task, bool) {
 }
 
 func (m *Manager) setState(id int, state TaskState, percent float64, detail string) bool {
+	return m.setStateWithFinalSpeed(id, state, percent, detail, "")
+}
+
+func (m *Manager) setStateWithFinalSpeed(id int, state TaskState, percent float64, detail, averageSpeed string) bool {
 	m.mu.Lock()
 	task, ok := m.tasks[id]
 	if !ok {
@@ -904,6 +918,9 @@ func (m *Manager) setState(id int, state TaskState, percent float64, detail stri
 	task.Detail = detail
 	if state != TaskRunning {
 		task.SpeedText = ""
+		if state == TaskDone || state == TaskError {
+			task.SpeedText = strings.TrimSpace(averageSpeed)
+		}
 	}
 	task.UpdatedAt = time.Now()
 	m.mu.Unlock()
@@ -936,7 +953,7 @@ func (m *Manager) setTaskSpeed(id int, speedText string) bool {
 	speedText = strings.TrimSpace(speedText)
 	m.mu.Lock()
 	task, ok := m.tasks[id]
-	if !ok {
+	if !ok || m.stopping || task.State != TaskRunning {
 		m.mu.Unlock()
 		return false
 	}
@@ -1007,12 +1024,14 @@ func (m *Manager) setThumbnailPath(id int, thumbnailPath string) bool {
 func (m *Manager) Pause(id int) bool {
 	m.mu.Lock()
 	task, ok := m.tasks[id]
-	if !ok || task.State == TaskPaused || task.State == TaskDone || task.State == TaskError {
+	if !ok || m.stopping || task.State == TaskPaused || task.State == TaskDone || task.State == TaskError {
 		m.mu.Unlock()
 		return false
 	}
 	daemon := m.activeWorkers[id]
 	if daemon != nil {
+		m.workerActions.Add(1)
+		defer m.workerActions.Done()
 		delete(m.activeWorkers, id)
 	}
 	task.State = TaskPaused
@@ -1032,7 +1051,7 @@ func (m *Manager) Pause(id int) bool {
 func (m *Manager) Resume(id int) bool {
 	m.mu.Lock()
 	task, ok := m.tasks[id]
-	if !ok || task.State != TaskPaused {
+	if !ok || m.stopping || task.State != TaskPaused {
 		m.mu.Unlock()
 		return false
 	}
@@ -1040,15 +1059,11 @@ func (m *Manager) Resume(id int) bool {
 	task.Detail = "resumed"
 	task.SpeedText = ""
 	task.UpdatedAt = time.Now()
+	m.pending = append(m.pending, id)
 	m.mu.Unlock()
 
 	log.Printf("task resumed id=%d", id)
 	signalAppRefresh()
-	select {
-	case m.queue <- id:
-	default:
-		go func() { m.queue <- id }()
-	}
 	m.signalScheduler()
 	return true
 }
@@ -1064,6 +1079,8 @@ func (m *Manager) Retry(id int) bool {
 		m.mu.Unlock()
 		return false
 	}
+	m.workerActions.Add(1)
+	defer m.workerActions.Done()
 	daemon := m.activeWorkers[id]
 	if daemon != nil {
 		delete(m.activeWorkers, id)
@@ -1091,6 +1108,10 @@ func (m *Manager) Retry(id int) bool {
 	m.mu.Lock()
 	m.finishProfileCleanupLocked(id)
 	ready := !m.stopping && m.tasks[id] == task && task.State == TaskQueued
+	if ready && !slices.Contains(m.pending, id) {
+		// A Pause/Resume during cleanup may already have registered this ID.
+		m.pending = append(m.pending, id)
+	}
 	m.mu.Unlock()
 	m.signalScheduler()
 	if !ready {
@@ -1098,12 +1119,6 @@ func (m *Manager) Retry(id int) bool {
 	}
 
 	log.Printf("task retry queued id=%d", id)
-	select {
-	case m.queue <- id:
-	default:
-		go func() { m.queue <- id }()
-	}
-	m.signalScheduler()
 	return true
 }
 
@@ -1118,10 +1133,12 @@ func (m *Manager) finishProfileCleanupLocked(id int) {
 func (m *Manager) Cancel(id int) bool {
 	m.mu.Lock()
 	task, ok := m.tasks[id]
-	if !ok || task.State == TaskDone || task.State == TaskError {
+	if !ok || m.stopping || task.State == TaskDone || task.State == TaskError {
 		m.mu.Unlock()
 		return false
 	}
+	m.workerActions.Add(1)
+	defer m.workerActions.Done()
 	daemon := m.activeWorkers[id]
 	if daemon != nil {
 		delete(m.activeWorkers, id)
@@ -1153,14 +1170,17 @@ func (m *Manager) Cancel(id int) bool {
 func (m *Manager) Delete(id int) bool {
 	m.mu.Lock()
 	task, ok := m.tasks[id]
-	if !ok {
+	if !ok || m.stopping {
 		m.mu.Unlock()
 		return false
 	}
+	m.workerActions.Add(1)
+	defer m.workerActions.Done()
 	daemon := m.activeWorkers[id]
 	if daemon != nil {
 		delete(m.activeWorkers, id)
 	}
+	m.profileCleanupIDs[id]++
 	delete(m.tasks, id)
 	m.order = removeTaskID(m.order, id)
 	m.pending = removeTaskID(m.pending, id)
@@ -1171,6 +1191,9 @@ func (m *Manager) Delete(id int) bool {
 	if err := cleanupTaskBrowserProfiles(id, task.Worker); err != nil {
 		log.Printf("task delete cleanup failed id=%d worker=%s err=%v", id, task.Worker, err)
 	}
+	m.mu.Lock()
+	m.finishProfileCleanupLocked(id)
+	m.mu.Unlock()
 	log.Printf("task deleted id=%d", id)
 	signalAppRefresh()
 	m.signalScheduler()
@@ -1206,6 +1229,10 @@ func (m *Manager) ApplyTaskActionBatch(ids []int, action string) (okCount int) {
 func (m *Manager) Quit() {
 	m.quitOnce.Do(func() {
 		m.CloseActiveWorkers()
+		// A registered control can be closed before its browser factory
+		// returns, and the run still owns the late browser and final cleanup.
+		// CloseActiveWorkers has set stopping, so no more runs can be added.
+		m.taskRuns.Wait()
 		close(m.stopped)
 	})
 }
@@ -1947,7 +1974,7 @@ func resolveTaskAssetPath(path string) string {
 		return ""
 	}
 	if !filepath.IsAbs(path) {
-		return resourcePath(path)
+		return resolveRelativeTaskAssetPath(path)
 	}
 	if info, err := os.Stat(path); err == nil && !info.IsDir() {
 		return path
@@ -1955,10 +1982,20 @@ func resolveTaskAssetPath(path string) string {
 	parts := strings.Split(filepath.Clean(path), string(filepath.Separator))
 	for index, part := range parts {
 		if strings.EqualFold(part, "runtime") && index+1 < len(parts) {
-			return resourcePath(filepath.Join(parts[index:]...))
+			return resolveRelativeTaskAssetPath(filepath.Join(parts[index:]...))
 		}
 	}
 	return path
+}
+
+func resolveRelativeTaskAssetPath(path string) string {
+	// portableResourcePath stores these paths relative to the project root,
+	// which may differ from the process's current directory.
+	candidate := filepath.Join(projectRootDir(), path)
+	if info, err := os.Stat(candidate); err == nil && info.Mode().IsRegular() {
+		return candidate
+	}
+	return resourcePath(path)
 }
 
 func defaultBrowserUserDataSource(browserPath string) string {
@@ -2029,15 +2066,7 @@ func browserProfileFreshness(path string) time.Time {
 	return latest
 }
 
-func browserProfileReadyMatches(dest, source string) bool {
-	raw, err := os.ReadFile(filepath.Join(dest, ".profile-ready"))
-	if err != nil {
-		return false
-	}
-	var marker browserProfileReadyMarker
-	if json.Unmarshal(raw, &marker) != nil {
-		return false
-	}
+func (marker browserProfileReadyMarker) matches(source string) bool {
 	if !strings.EqualFold(filepath.Clean(marker.Source), filepath.Clean(source)) {
 		return false
 	}
@@ -2053,10 +2082,12 @@ func browserProfileSeedSource(worker, browserPath string) (string, error) {
 	if err := recoverBrowserProfileSwap(verified); err != nil {
 		return "", err
 	}
-	if _, err := os.Stat(filepath.Join(verified, ".profile-ready")); err == nil {
-		return verified, nil
-	} else if !os.IsNotExist(err) {
+	marker, err := loadBrowserProfileReadyMarker(verified)
+	if err != nil {
 		return "", err
+	}
+	if marker != nil {
+		return verified, nil
 	}
 	return "", nil
 }
@@ -2279,13 +2310,15 @@ func ensureTaskBrowserProfile(taskID int, worker, purpose, browserPath, sourceOv
 		}
 	}
 	if !force {
-		if _, err := os.Stat(filepath.Join(dest, ".profile-ready")); err == nil {
-			if source == "" || browserProfileReadyMatches(dest, source) {
-				if err := discardBrowserSessionRestore(dest); err != nil {
-					return "", fmt.Errorf("discard browser session restore: %w", err)
-				}
-				return dest, nil
+		marker, err := loadBrowserProfileReadyMarker(dest)
+		if err != nil {
+			return "", err
+		}
+		if marker != nil && (source == "" || marker.matches(source)) {
+			if err := discardBrowserSessionRestore(dest); err != nil {
+				return "", fmt.Errorf("discard browser session restore: %w", err)
 			}
+			return dest, nil
 		}
 	}
 	if source == "" && purpose != "content" {
@@ -2365,6 +2398,36 @@ func updateMachineBrowserProfile(browserPath, source string) (string, error) {
 // references this exact per-task profile. The Python worker may exit before its
 // browser child, so killing only the worker process tree is not sufficient.
 func quiesceBrowserProfile(profilePath string) error {
+	return quiesceBrowserProfiles(profilePath, false)
+}
+
+const browserProfileCleanupScript = `
+$profile = [IO.Path]::GetFullPath($env:COMIC_PROFILE_PATH).TrimEnd('\')
+$includeChildren = $env:COMIC_PROFILE_CHILDREN -eq 'true'
+$argument = '(?i)(?<!\S)(?:"--user-data-dir=([^"]+)"|--user-data-dir(?:=|\s+)(?:"([^"]+)"|([^\s"]+)))(?=\s|$)'
+$clock = [Diagnostics.Stopwatch]::StartNew()
+$attempted = $false
+while ($true) {
+    $owned = @(Get-CimInstance Win32_Process -Filter "Name='chrome.exe' OR Name='chromium.exe' OR Name='msedge.exe' OR Name='brave.exe'" -ErrorAction Stop | Where-Object {
+        $match = [regex]::Match([string]$_.CommandLine, $argument)
+        if (!$match.Success) { return $false }
+        $arg = $(if ($match.Groups[1].Success) { $match.Groups[1].Value } elseif ($match.Groups[2].Success) { $match.Groups[2].Value } else { $match.Groups[3].Value })
+        if (![IO.Path]::IsPathRooted($arg)) { return $false }
+        try { $dir = [IO.Path]::GetFullPath($arg).TrimEnd('\') } catch { return $false }
+        return [string]::Equals($dir, $profile, [StringComparison]::OrdinalIgnoreCase) -or
+            ($includeChildren -and $dir.StartsWith($profile + '\', [StringComparison]::OrdinalIgnoreCase))
+    })
+    if ($owned.Count -eq 0) { exit 0 }
+    # Even if CIM uses up the soft budget on the first scan, try one
+    # stop and confirm the result. The Go caller still enforces its hard deadline.
+    if ($attempted -and $clock.Elapsed.TotalSeconds -ge 16) { exit 23 }
+    foreach ($process in $owned) { Stop-Process -Id $process.ProcessId -Force -ErrorAction SilentlyContinue }
+    $attempted = $true
+    Start-Sleep -Milliseconds 200
+}
+`
+
+func quiesceBrowserProfiles(profilePath string, includeChildren bool) error {
 	profilePath = strings.TrimSpace(profilePath)
 	if profilePath == "" || runtime.GOOS != "windows" {
 		return nil
@@ -2373,11 +2436,15 @@ func quiesceBrowserProfile(profilePath string) error {
 	if err != nil {
 		return err
 	}
-	script := `$profile=[IO.Path]::GetFullPath($env:COMIC_PROFILE_PATH).TrimEnd('\'); $quoted='--user-data-dir="'+$profile+'"'; $plainPattern=[regex]::Escape('--user-data-dir='+$profile)+'(?=$|\s)'; $spacedQuoted='--user-data-dir "'+$profile+'"'; $spacedPattern=[regex]::Escape('--user-data-dir '+$profile)+'(?=$|\s)'; $deadline=(Get-Date).AddSeconds(8); do { $matches=@(Get-CimInstance Win32_Process -Filter "Name='chrome.exe' OR Name='chromium.exe' OR Name='msedge.exe' OR Name='brave.exe'" -ErrorAction Stop | Where-Object { $_.CommandLine -and ($_.CommandLine.IndexOf($quoted,[StringComparison]::OrdinalIgnoreCase) -ge 0 -or $_.CommandLine.IndexOf($spacedQuoted,[StringComparison]::OrdinalIgnoreCase) -ge 0 -or [regex]::IsMatch($_.CommandLine,$plainPattern,[Text.RegularExpressions.RegexOptions]::IgnoreCase) -or [regex]::IsMatch($_.CommandLine,$spacedPattern,[Text.RegularExpressions.RegexOptions]::IgnoreCase)) }); foreach($process in $matches) { Stop-Process -Id $process.ProcessId -Force -ErrorAction SilentlyContinue }; if($matches.Count -eq 0) { exit 0 }; Start-Sleep -Milliseconds 200 } while((Get-Date) -lt $deadline); exit 23`
-	cmd := exec.Command("powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script)
-	cmd.Env = append(os.Environ(), "COMIC_PROFILE_PATH="+absPath)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", browserProfileCleanupScript)
+	cmd.Env = append(os.Environ(), "COMIC_PROFILE_PATH="+absPath, "COMIC_PROFILE_CHILDREN="+strconv.FormatBool(includeChildren))
 	cmd.SysProcAttr = hiddenSysProcAttr()
 	output, err := cmd.CombinedOutput()
+	if ctx.Err() != nil {
+		return fmt.Errorf("release browser profile %s: %w", absPath, ctx.Err())
+	}
 	if err != nil {
 		return fmt.Errorf("release browser profile %s: %w: %s", absPath, err, strings.TrimSpace(string(output)))
 	}
@@ -2417,7 +2484,8 @@ func cleanupTaskBrowserProfiles(taskID int, worker string) error {
 	if root == "" {
 		return nil
 	}
-	if err := quiesceBrowserProfile(root); err != nil {
+	// Chromium starts in a per-engine child, not at the task directory.
+	if err := quiesceBrowserProfiles(root, true); err != nil {
 		return err
 	}
 	var lastErr error

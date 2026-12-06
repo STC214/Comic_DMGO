@@ -25,7 +25,7 @@ type emptyLaterReader struct {
 func (b *emptyLaterReader) Snapshot(_ context.Context, target string) (myreadingSnapshot, error) {
 	b.visits = append(b.visits, target)
 	if len(b.visits) == 1 {
-		return myreadingSnapshot{URL: target, Title: "Reader fixture", Images: []string{b.imageURL}, Next: "https://myreadingmanga.info/empty-later/2/"}, nil
+		return myreadingSnapshot{URL: target, Title: "Reader fixture", Images: []string{b.imageURL}, NextURLs: []string{"https://myreadingmanga.info/empty-later/2/"}}, nil
 	}
 	return myreadingSnapshot{URL: target, Title: "Empty reader fixture"}, nil
 }

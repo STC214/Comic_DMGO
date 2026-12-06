@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -59,6 +60,66 @@ func flowFixSetup(t *testing.T, settings string, browserFactory func() myreading
 	setChromiumPath(bin)
 	createMyreadingBrowser = func(string, string, string, bool, string) (myreadingBrowser, error) { return browserFactory(), nil }
 	return root
+}
+
+type startupShutdownBrowser struct {
+	fakeMyreadingBrowser
+	closed chan struct{}
+}
+
+func (b *startupShutdownBrowser) Close() { close(b.closed) }
+
+func TestShutdownWaitsForBrowserStillStarting(t *testing.T) {
+	started, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	unblock := func() { once.Do(func() { close(release) }) }
+	defer unblock()
+	browser := &startupShutdownBrowser{closed: make(chan struct{})}
+	root := flowFixSetup(t, `{"maxPages":2,"requestDelayMs":0}`, func() myreadingBrowser {
+		close(started)
+		<-release
+		return browser
+	})
+	m := NewManager()
+	task := m.AddTask("https://myreadingmanga.info/fixture-startup/", "", root, false, false)
+	m.Start()
+	select {
+	case <-started:
+	case <-time.After(10 * time.Second):
+		t.Fatal("task did not enter browser startup")
+	}
+	quit := make(chan struct{})
+	go func() { m.Quit(); close(quit) }()
+	select {
+	case <-quit:
+		t.Error("shutdown completed before the starting browser was available to close")
+	case <-time.After(200 * time.Millisecond):
+	}
+	unblock()
+	select {
+	case <-browser.closed:
+	case <-time.After(15 * time.Second):
+		t.Fatal("late browser was not closed")
+	}
+	select {
+	case <-quit:
+	case <-time.After(25 * time.Second):
+		t.Fatal("shutdown did not complete after browser startup was released")
+	}
+	// Avoid leaving work running against the fixture even on the old implementation.
+	deadline := time.Now().Add(25 * time.Second)
+	for {
+		m.mu.Lock()
+		retired := !m.runningIDs[task.ID]
+		m.mu.Unlock()
+		if retired {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("scheduler attempt did not retire")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
 }
 
 func TestTaskFlowFixEnforcesPerPageTimeout(t *testing.T) {
@@ -150,6 +211,9 @@ func TestTaskFlowFixUntitledRetryReusesResumeDirectory(t *testing.T) {
 	if old.State != TaskError || old.Title != "myreading-1" || old.OutputDir == "" {
 		t.Fatalf("unexpected first attempt: %+v", old)
 	}
+	if !strings.HasPrefix(old.SpeedText, "平均 ") {
+		t.Errorf("failed task lost its measured average: speed=%q", old.SpeedText)
+	}
 	if _, err := os.Stat(filepath.Join(old.OutputDir, "0001.png")); err != nil {
 		t.Fatal(err)
 	}
@@ -163,6 +227,9 @@ func TestTaskFlowFixUntitledRetryReusesResumeDirectory(t *testing.T) {
 	got, _ := m.taskCopy(task.ID)
 	if got.State != TaskDone || old.OutputDir != got.OutputDir || first.Load() != 1 {
 		t.Fatalf("retry did not resume: old=%s new=%s state=%s first requests=%d", old.OutputDir, got.OutputDir, got.State, first.Load())
+	}
+	if !strings.HasPrefix(got.SpeedText, "平均 ") {
+		t.Errorf("completed task lost its measured average: speed=%q", got.SpeedText)
 	}
 	t.Log("same task and URLs reused the first image and previous directory")
 }

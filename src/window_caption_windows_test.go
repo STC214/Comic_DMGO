@@ -149,6 +149,23 @@ func TestCaptionStartupFitsWorkArea(t *testing.T) {
 	}
 }
 
+func TestCaptionStartupIgnoresReversedPersistedCoordinates(t *testing.T) {
+	work := win.RECT{Left: -1600, Top: 48, Right: 0, Bottom: 900}
+	startup := win.RECT{Left: -1300, Top: 100, Right: -650, Bottom: 740}
+	for _, bad := range []persistedRect{
+		{Left: math.MaxInt32 - 649, Top: 100, Right: math.MinInt32, Bottom: 740},
+		{Left: -1300, Top: math.MaxInt32 - 639, Right: -650, Bottom: math.MinInt32},
+	} {
+		state := persistedWindowPlacement{Valid: true, NormalPosition: bad}
+		if validPersistedRect(bad) {
+			t.Errorf("reversed saved coordinates accepted: %+v", bad)
+		}
+		if got := fitStartupRect(startup, work, state); got != startup {
+			t.Errorf("invalid saved placement changed the visible startup rectangle: %+v", got)
+		}
+	}
+}
+
 type captionTestCanvas struct {
 	fyne.Canvas
 	scale float32

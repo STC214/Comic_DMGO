@@ -7,6 +7,8 @@ Windows 漫画下载器。目前 `myreadingmanga` 下载链路由 Go 实现，�
 
 两条线路共用相同 UI、任务状态、验证会话、图片校验、断点续传、实时速度和资源回收逻辑。
 
+当前发布版本：[`20261206101610`](https://github.com/STC214/Comic_DMGO/releases/tag/20261206101610)。[版本说明与已知问题](docs/发布说明-20261206101610.md)。
+
 ## 当前下载流程
 
 1. 使用真实 Chromium 和任务独立 profile 启动浏览器。
@@ -14,7 +16,7 @@ Windows 漫画下载器。目前 `myreadingmanga` 下载链路由 Go 实现，�
 3. 检测到验证页面时显示同一个浏览器窗口，等待用户完成验证。
 4. 验证完成后隐藏窗口，采集标题、分页和原图地址。
 5. 优先通过浏览器会话读取图片；失败时携带 Cookie、Referer 和 User-Agent 走 HTTP 回退。
-6. 图片先写入 `.part`，解码校验成功后再原子重命名。
+6. 图片先写入临时文件，解码校验后提交图片与来源记录；中断后检查提交日志再恢复。
 7. 已存在且校验通过的图片直接复用，支持任务重试和断点续传。
 8. 任务结束、失败或取消后关闭浏览器并清理任务 profile 和相关进程。
 
@@ -54,6 +56,8 @@ Windows 漫画下载器。目前 `myreadingmanga` 下载链路由 Go 实现，�
 4. 系统 Chrome、Edge、Chromium 或 Brave。
 
 因此便携包始终优先使用包内 Chromium。
+
+手动选择 Chromium 时，版本探测在后台运行。超时仍为 30 秒；超时或退出时会取消并等待探测子进程。自动安装探测失败时保留旧安装。
 
 ## 构建与测试
 
@@ -99,11 +103,7 @@ yyyyMMddHHmmss
 - 字体、配置及可写运行目录
 - SHA256 文件清单
 
-当前包：
-
-```text
-dist\Comic_PC_Portable_20260812105826.zip
-```
+当前包：[`Comic_PC_Portable_20261206101610.zip`](https://github.com/STC214/Comic_DMGO/releases/download/20261206101610/Comic_PC_Portable_20261206101610.zip)。同页提供 `SHA256SUMS.txt`。独立 EXE 只用于已有完整运行时的便携目录，不替代完整 ZIP。
 
 解压后直接运行 `Comic_PC.exe`，不要求目标机器预装 Go、Node.js、Python、Playwright 或浏览器。
 
@@ -126,6 +126,7 @@ dist\Comic_PC_Portable_20260812105826.zip
 - `bin/`、`dist/`、`artifacts/`：开发构建、便携包和验证产物。
 - `runtime/`、`download/`、`logs/`：运行数据、下载和日志，位置不变。
 - [项目工作区规则](src/AGENTS.md)：修改源码和脚本前请阅读。
+- [审查与收口规则](AGENTS.md)、[场景验收表](docs/审查对账与验收.md)、[历史证据索引](docs/历史审查证据索引.md)。
 
 Windows x64 图标资源随源码检出，不依赖本机遗留文件。替换 `src/assets/app.ico` 后，可从项目根目录用 GNU `windres` 更新资源对象：
 

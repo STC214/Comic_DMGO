@@ -4,11 +4,13 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"image/color"
 	"log"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -257,6 +259,8 @@ type fyneUI struct {
 	chromiumPath        string
 	chromiumSetupActive atomic.Bool
 	chromiumInstalling  atomic.Bool
+	chromiumProbeCancel context.CancelFunc // UI thread only.
+	chromiumProbeDone   <-chan struct{}    // UI thread only.
 	taskRangeDragActive bool
 	taskRangeDragAnchor int
 	taskRangeDragAppend bool
@@ -367,6 +371,10 @@ func newFyneUI(manager *Manager, persisted *persistedAppState) *fyneUI {
 		}
 		ui.persistMu.Unlock()
 		windowPlacement := ui.captureWindowPlacement()
+		probeDone := ui.chromiumProbeDone
+		if ui.chromiumProbeCancel != nil {
+			ui.chromiumProbeCancel()
+		}
 		ui.setExitProgress("Exiting, cleaning up resources.", "Preparing to save task state")
 		go func() {
 			ui.stopAutoPersistLoop()
@@ -382,6 +390,9 @@ func newFyneUI(manager *Manager, persisted *persistedAppState) *fyneUI {
 				ui.setExitProgress("Exiting, cleaning up resources.", "Stopping scheduler")
 			})
 			ui.manager.Quit()
+			if probeDone != nil {
+				<-probeDone
+			}
 			ui.runOnMain(func() {
 				ui.setExitProgress("Cleanup complete", "All resources closed, exiting in 0.5s")
 			})
@@ -1701,28 +1712,25 @@ func (ui *fyneUI) requestPersist() {
 	if ui == nil || persistedStateReadOnly.Load() || ui.closing.Load() || ui.shutdownActive.Load() || !ui.windowReady.Load() {
 		return
 	}
-	if !ui.persistPending.CompareAndSwap(false, true) {
-		ui.persistMu.Lock()
-		if ui.persistTimer != nil {
-			ui.persistTimer.Stop()
-			ui.persistTimer.Reset(800 * time.Millisecond)
-		} else {
-			ui.persistPending.Store(false)
-		}
-		ui.persistMu.Unlock()
+	ui.persistMu.Lock()
+	defer ui.persistMu.Unlock()
+	// Keep one deadline for the burst: saving reads the latest state, so
+	// continuous progress updates need not push the save back indefinitely.
+	if ui.persistTimer != nil {
 		return
 	}
-	ui.persistMu.Lock()
+	ui.persistPending.Store(true)
 	ui.persistTimer = time.AfterFunc(800*time.Millisecond, func() {
 		ui.persistMu.Lock()
 		ui.persistTimer = nil
-		ui.persistMu.Unlock()
 		ui.persistPending.Store(false)
+		ui.persistMu.Unlock()
 		ui.runOnMain(func() {
-			ui.savePersistedState()
+			if !ui.closing.Load() && !ui.shutdownActive.Load() {
+				ui.savePersistedState()
+			}
 		})
 	})
-	ui.persistMu.Unlock()
 }
 
 func (ui *fyneUI) runOnMain(fn func()) {
@@ -2123,7 +2131,9 @@ func validWindowRect(rect win.RECT) bool {
 }
 
 func validPersistedRect(rect persistedRect) bool {
-	return rect.Right-rect.Left >= 300 && rect.Bottom-rect.Top >= 200
+	width := int64(rect.Right) - int64(rect.Left)
+	height := int64(rect.Bottom) - int64(rect.Top)
+	return width >= 300 && width <= math.MaxInt32 && height >= 200 && height <= math.MaxInt32
 }
 
 func (ui *fyneUI) applySnapshot(snapshot AppState) {
@@ -2304,32 +2314,33 @@ func (ui *fyneUI) addTaskFromInput() {
 }
 
 func (ui *fyneUI) addTaskWithValuesPrompted(url, downloadRoot string) {
-	if ui == nil || ui.manager == nil {
-		return
-	}
-	if existing := ui.manager.FindTaskByURL(url); existing != nil {
-		ui.showDuplicateTaskPrompt(url, downloadRoot, existing)
-		return
-	}
-	ui.addTaskWithValues(url, downloadRoot)
+	ui.addTaskWithValues(url, downloadRoot, false)
 }
 
 func (ui *fyneUI) addTaskWithValuesForced(url, downloadRoot string) {
-	if ui == nil || ui.manager == nil {
-		return
-	}
-	ui.addTaskWithValues(url, downloadRoot)
+	ui.addTaskWithValues(url, downloadRoot, true)
 }
 
-func (ui *fyneUI) addTaskWithValues(url, downloadRoot string) {
+func (ui *fyneUI) addTaskWithValues(url, downloadRoot string, allowDuplicate bool) {
 	if ui == nil || ui.manager == nil {
 		return
 	}
-	log.Printf("ui add task requested url=%s downloadRoot=%s", url, downloadRoot)
-	if !ui.ensureChromiumReady(func() { ui.addTaskWithValues(url, downloadRoot) }) {
+	route := prefilterSiteRoute(url)
+	if !route.ok {
+		ui.setStatus("请输入有效的 MyReading 网址")
 		return
 	}
-	headless := defaultHeadlessForRoute(prefilterSiteRoute(url), url)
+	if !allowDuplicate {
+		if existing := ui.manager.FindTaskByURL(url); existing != nil {
+			ui.showDuplicateTaskPrompt(url, downloadRoot, existing)
+			return
+		}
+	}
+	log.Printf("ui add task requested url=%s downloadRoot=%s", url, downloadRoot)
+	if !ui.ensureChromiumReady(func() { ui.addTaskWithValues(url, downloadRoot, allowDuplicate) }) {
+		return
+	}
+	headless := defaultHeadlessForRoute(route, url)
 	task := ui.manager.AddTask(url, "", downloadRoot, headless, false)
 	ui.urlEntry.SetText("")
 	ui.setStatus(fmt.Sprintf("\u4efb\u52a1 #%d \u5df2\u6dfb\u52a0", task.ID))
@@ -2354,12 +2365,7 @@ func (ui *fyneUI) showImportHistoryDialog() {
 	if !ok {
 		return
 	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		ui.setStatus(fmt.Sprintf("\u5bfc\u5165\u5386\u53f2\u8bb0\u5f55\u5931\u8d25\uff1a%v", err))
-		return
-	}
-	state, err := parsePersistedAppState(data)
+	state, err := readPersistedAppState(path)
 	if err != nil {
 		ui.setStatus(fmt.Sprintf("\u5bfc\u5165\u5386\u53f2\u8bb0\u5f55\u5931\u8d25\uff1a%v", err))
 		return
@@ -2573,7 +2579,7 @@ func (ui *fyneUI) ensureChromiumReady(onReady func()) bool {
 }
 
 func (ui *fyneUI) showChromiumSetupDialog(onReady func()) {
-	if ui == nil || ui.window == nil {
+	if ui == nil || ui.window == nil || ui.closing.Load() || ui.chromiumInstalling.Load() {
 		return
 	}
 	if !ui.chromiumSetupActive.CompareAndSwap(false, true) {
@@ -2598,24 +2604,31 @@ func (ui *fyneUI) showChromiumSetupDialog(onReady func()) {
 	dlg.Show()
 }
 func (ui *fyneUI) runChromiumAutoDownload(onReady func()) {
-	if !ui.chromiumInstalling.CompareAndSwap(false, true) {
+	if ui.closing.Load() || !ui.chromiumInstalling.CompareAndSwap(false, true) {
 		return
 	}
-	defer ui.chromiumInstalling.Store(false)
 	runtimeRoot := runtimeRootDir()
 	ui.runOnMain(func() { ui.setStatus("\u6b63\u5728\u4e0b\u8f7d Chromium...") })
 	chromiumExe, err := downloadChromiumToRuntime(runtimeRoot)
 	if err != nil {
 		ui.runOnMain(func() {
+			defer ui.chromiumInstalling.Store(false)
 			ui.chromiumSetupActive.Store(false)
+			if ui.closing.Load() {
+				return
+			}
 			dialog.ShowError(err, ui.window)
 			ui.setStatus("Chromium \u4e0b\u8f7d\u5931\u8d25")
 		})
 		return
 	}
 	ui.runOnMain(func() {
-		ui.rememberChromiumPath(chromiumExe)
+		defer ui.chromiumInstalling.Store(false)
 		ui.chromiumSetupActive.Store(false)
+		if ui.closing.Load() {
+			return
+		}
+		ui.rememberChromiumPath(chromiumExe)
 		ui.setStatus("Chromium \u5df2\u5c31\u7eea")
 		if onReady != nil {
 			onReady()
@@ -2624,7 +2637,7 @@ func (ui *fyneUI) runChromiumAutoDownload(onReady func()) {
 	})
 }
 func (ui *fyneUI) chooseChromiumDirectory(onReady func()) {
-	if ui == nil || ui.window == nil {
+	if ui == nil || ui.window == nil || ui.closing.Load() || ui.chromiumInstalling.Load() {
 		return
 	}
 	dlg := dialog.NewFolderOpen(func(uri fyne.ListableURI, err error) {
@@ -2633,28 +2646,41 @@ func (ui *fyneUI) chooseChromiumDirectory(onReady func()) {
 			dialog.ShowError(err, ui.window)
 			return
 		}
-		if uri == nil {
+		if uri == nil || ui.closing.Load() || !ui.chromiumInstalling.CompareAndSwap(false, true) {
 			return
 		}
 		selected := strings.TrimSpace(uri.Path())
-		resolved := resolveChromiumExecutablePath(selected)
-		if resolved == "" {
-			resolved = resolveChromiumExecutableInDir(selected)
-		}
-		if resolved == "" {
-			dialog.ShowError(fmt.Errorf("chrome.exe was not found in %s", selected), ui.window)
-			return
-		}
-		if err := verifyChromiumExecutable(resolved); err != nil {
-			dialog.ShowError(err, ui.window)
-			return
-		}
-		ui.rememberChromiumPath(resolved)
-		ui.setStatus("Chromium \u8def\u5f84\u5df2\u66f4\u65b0")
-		if onReady != nil {
-			onReady()
-		}
-		dialog.ShowInformation("Chromium \u5df2\u5c31\u7eea", "\u6240\u9009 Chromium \u8def\u5f84\u9a8c\u8bc1\u6210\u529f\u3002", ui.window)
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		ui.chromiumProbeCancel, ui.chromiumProbeDone = cancel, done
+		go func() {
+			defer close(done)
+			defer cancel()
+			resolved := resolveChromiumExecutablePath(selected)
+			var probeErr error
+			if resolved == "" {
+				probeErr = fmt.Errorf("chrome.exe was not found in %s", selected)
+			} else {
+				probeErr = verifyChromiumExecutableContext(ctx, resolved, 30*time.Second)
+			}
+			ui.runOnMain(func() {
+				ui.chromiumProbeCancel, ui.chromiumProbeDone = nil, nil
+				ui.chromiumInstalling.Store(false)
+				if ui.closing.Load() {
+					return
+				}
+				if probeErr != nil {
+					dialog.ShowError(probeErr, ui.window)
+					return
+				}
+				ui.rememberChromiumPath(resolved)
+				ui.setStatus("Chromium \u8def\u5f84\u5df2\u66f4\u65b0")
+				if onReady != nil {
+					onReady()
+				}
+				dialog.ShowInformation("Chromium \u5df2\u5c31\u7eea", "\u6240\u9009 Chromium \u8def\u5f84\u9a8c\u8bc1\u6210\u529f\u3002", ui.window)
+			})
+		}()
 	}, ui.window)
 	dlg.SetOnClosed(func() { ui.chromiumSetupActive.Store(false) })
 	dlg.Show()

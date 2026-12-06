@@ -36,15 +36,13 @@ func resolveDownloadedFilePath(raw string) string {
 	if raw == "" {
 		return ""
 	}
-	candidates := []string{raw}
 	if !filepath.IsAbs(raw) {
-		candidates = append(candidates, filepath.Join(projectRootDir(), raw))
+		// Workers run with projectRootDir as their working directory.
+		// The UI may have been launched from src or another directory.
+		raw = filepath.Join(projectRootDir(), raw)
 	}
-	for _, candidate := range candidates {
-		info, err := os.Stat(candidate)
-		if err == nil && !info.IsDir() {
-			return candidate
-		}
+	if info, err := os.Stat(raw); err == nil && info.Mode().IsRegular() {
+		return raw
 	}
 	return ""
 }
@@ -290,10 +288,26 @@ func convertImageToThumbnailJPG(srcPath, dstPath string, maxWidth, maxHeight uin
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(dstPath), 0o755); err != nil {
+	dir := filepath.Dir(dstPath)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	return os.WriteFile(dstPath, jpg, 0o644)
+	// Keep a rendered cover in place until the complete replacement is ready.
+	f, err := os.CreateTemp(dir, ".thumbnail-*.tmp")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	if _, err = f.Write(jpg); err == nil {
+		err = f.Sync()
+	}
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), dstPath)
 }
 
 func buildTaskThumbnailFromResult(taskID int, workerName, title, outputDir string, result map[string]any) (string, error) {

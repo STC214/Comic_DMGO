@@ -110,7 +110,7 @@ func (b *followupBrowser) Snapshot(_ context.Context, target string) (myreadingS
 	if b.challengeAgain {
 		return myreadingSnapshot{Verification: true}, nil
 	}
-	return myreadingSnapshot{URL: target, Title: "Fixture", Images: []string{b.imageURL}, Next: b.next}, nil
+	return myreadingSnapshot{URL: target, Title: "Fixture", Images: []string{b.imageURL}, NextURLs: []string{b.next}}, nil
 }
 func (b *followupBrowser) CurrentSnapshot(context.Context) (myreadingSnapshot, error) {
 	if !b.challengeAgain {

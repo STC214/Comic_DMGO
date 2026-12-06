@@ -16,8 +16,11 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func auditPagePNG(t *testing.T, c color.RGBA) []byte {
@@ -90,6 +93,116 @@ type auditClosedWorker struct{ closed atomic.Bool }
 
 func (w *auditClosedWorker) Close() { w.closed.Store(true) }
 
+type auditShutdownWorker struct {
+	started chan<- int
+	release <-chan struct{}
+	id      int
+	calls   atomic.Int32
+}
+
+func (w *auditShutdownWorker) Close() {
+	w.calls.Add(1)
+	w.started <- w.id
+	<-w.release
+}
+
+func TestShutdownStartsAllWorkerClosesAndWaits(t *testing.T) {
+	m := NewManager()
+	started := make(chan int, 4)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	defer unblock()
+	a := &auditShutdownWorker{started: started, release: release, id: 1}
+	b := &auditShutdownWorker{started: started, release: release, id: 2}
+	m.activeWorkers = map[int]activeTaskWorker{1: a, 2: b}
+	first := make(chan struct{})
+	go func() { m.CloseActiveWorkers(); close(first) }()
+waitForStarts:
+	for i := 0; i < 2; i++ {
+		select {
+		case <-started:
+		case <-time.After(time.Second):
+			t.Error("a worker cleanup was blocked by another worker")
+			break waitForStarts
+		}
+	}
+
+	entered, finished := make(chan struct{}), make(chan struct{})
+	go func() { close(entered); m.Quit(); close(finished) }()
+	<-entered
+	select {
+	case <-m.stopped:
+		t.Error("Quit closed the scheduler stop signal while worker cleanup was blocked")
+	case <-time.After(150 * time.Millisecond):
+	}
+	unblock()
+	select {
+	case <-finished:
+	case <-time.After(time.Second):
+		t.Fatal("Quit did not finish after worker cleanup")
+	}
+	<-first
+	if a.calls.Load() != 1 || b.calls.Load() != 1 {
+		t.Errorf("workers closed %d and %d times, want once each", a.calls.Load(), b.calls.Load())
+	}
+}
+
+func TestShutdownWaitsForActionOwnedWorkerClose(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		state  TaskState
+		action func(*Manager, int) bool
+	}{
+		{"pause", TaskRunning, (*Manager).Pause},
+		{"retry", TaskError, (*Manager).Retry},
+		{"cancel", TaskRunning, (*Manager).Cancel},
+		{"delete", TaskRunning, (*Manager).Delete},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := NewManager()
+			started := make(chan int, 2)
+			release := make(chan struct{})
+			var once sync.Once
+			unblock := func() { once.Do(func() { close(release) }) }
+			defer unblock()
+			w := &auditShutdownWorker{started: started, release: release, id: 1}
+			m.tasks[1] = &Task{ID: 1, State: tc.state}
+			m.order = []int{1}
+			m.activeWorkers[1] = w
+			actionDone := make(chan bool, 1)
+			go func() { actionDone <- tc.action(m, 1) }()
+			select {
+			case <-started:
+			case <-time.After(2 * time.Second):
+				t.Fatal("task action did not begin closing its worker")
+			}
+			quitEntered, quitDone := make(chan struct{}), make(chan struct{})
+			go func() { close(quitEntered); m.Quit(); close(quitDone) }()
+			<-quitEntered
+			select {
+			case <-m.stopped:
+				t.Error("shutdown signalled completion while the task action was closing its worker")
+			case <-time.After(150 * time.Millisecond):
+			}
+			unblock()
+			select {
+			case <-actionDone:
+			case <-time.After(2 * time.Second):
+				t.Fatal("task action did not finish after releasing its worker")
+			}
+			select {
+			case <-quitDone:
+			case <-time.After(2 * time.Second):
+				t.Fatal("shutdown did not finish after task cleanup")
+			}
+			if w.calls.Load() != 1 {
+				t.Errorf("worker closed %d times, want once", w.calls.Load())
+			}
+		})
+	}
+}
+
 func TestAuditLateWorkerAndResumeSerialization(t *testing.T) {
 	m := NewManager()
 	m.tasks[1] = &Task{ID: 1, State: TaskQueued}
@@ -108,7 +221,8 @@ func TestAuditLateWorkerAndResumeSerialization(t *testing.T) {
 	if !m.Resume(1) {
 		t.Fatal("resume failed")
 	}
-	m.pending = append([]int{<-m.queue}, m.pending...)
+	// Place the still-unwinding task at the front to exercise skipping it.
+	m.pending[0], m.pending[1] = m.pending[1], m.pending[0]
 	if got := m.claimTaskLocked(); got != 2 {
 		t.Fatalf("resuming task blocked unrelated task: %d", got)
 	}
@@ -131,6 +245,54 @@ func TestAuditCorruptStateDisablesSave(t *testing.T) {
 	defer persistedStateReadOnly.Store(previous)
 	if err := savePersistedAppState(&persistedAppState{}); err == nil {
 		t.Fatal("write guard cleared without recovery")
+	}
+}
+
+func TestAuditHistoryReadRejectsOversizedValidJSON(t *testing.T) {
+	const limit = 64 << 20
+	const fixture = `{"version":5,"tasks":[{"id":8,"state":"done"}]}`
+	path := filepath.Join(t.TempDir(), "history.json")
+	raw := bytes.Repeat([]byte(" "), limit+1)
+	copy(raw, fixture)
+	if err := os.WriteFile(path, raw[:limit], 0600); err != nil {
+		t.Fatal(err)
+	}
+	if state, err := loadPersistedAppStateFromPath(path); err != nil || state == nil || len(state.Tasks) != 1 {
+		t.Fatalf("valid history at the size limit was rejected: %v", err)
+	}
+	if err := os.WriteFile(path, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if state, err := loadPersistedAppStateFromPath(path); state != nil || err == nil || !strings.Contains(err.Error(), "size limit") {
+		t.Errorf("oversized history accepted=%t, error=%v", state != nil, err)
+	}
+}
+
+func TestAuditHistorySavePreservesPreviousWhenOversized(t *testing.T) {
+	root := t.TempDir()
+	if err := os.Mkdir(filepath.Join(root, "workers"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(root)
+	path := filepath.Join(root, "runtime", "comic_downloader_state.json")
+	if actual := persistedStatePath(); actual != path {
+		t.Fatalf("unexpected fixture state path: %s", actual)
+	}
+	original := &persistedAppState{Tasks: []*Task{{ID: 1, State: TaskDone, Title: "original"}}}
+	if err := savePersistedAppState(original); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oversized := &persistedAppState{Tasks: []*Task{{ID: 1, State: TaskDone, Title: strings.Repeat("x", 64<<20)}}}
+	if err := savePersistedAppState(oversized); err == nil || !strings.Contains(err.Error(), "size limit") {
+		t.Errorf("oversized state save not rejected: %v", err)
+	}
+	after, err := os.ReadFile(path)
+	if err != nil || !bytes.Equal(before, after) {
+		t.Errorf("previous history not preserved: old=%d new=%d error=%v", len(before), len(after), err)
 	}
 }
 

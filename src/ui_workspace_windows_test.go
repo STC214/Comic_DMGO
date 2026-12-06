@@ -42,6 +42,34 @@ func TestWorkspaceLayout(t *testing.T) {
 	}
 }
 
+func TestWorkspaceInvalidURLPreservesDraftAndQueue(t *testing.T) {
+	app := test.NewApp()
+	t.Cleanup(app.Quit)
+	bin := filepath.Join(t.TempDir(), "chrome.exe")
+	if err := os.WriteFile(bin, []byte("fixture, not launched"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	m := NewManager()
+	ui := &fyneUI{app: app, manager: m, chromiumPath: bin, pages: make(map[string]fyne.CanvasObject)}
+	ui.buildUI()
+	// This headless driver does not serialize deferred refreshes on a real
+	// UI thread. Keep this test on the synchronous submission path.
+	ui.refreshPending.Store(true)
+	for _, raw := range []string{"https:///missing-host", "https://example.invalid/not-supported"} {
+		ui.urlEntry.SetText(raw)
+		ui.addBtn.OnTapped()
+		if got := m.Snapshot(); got.Queue != 0 || ui.urlEntry.Text != raw || !strings.Contains(ui.statusLabel.Text, "MyReading") {
+			t.Errorf("invalid address %q: queued=%d draft=%q status=%q", raw, got.Queue, ui.urlEntry.Text, ui.statusLabel.Text)
+		}
+	}
+	const valid = "myreadingmanga.info/work-fixture/"
+	ui.urlEntry.SetText(valid)
+	ui.addBtn.OnTapped()
+	if got := m.FindTaskByURL(valid); got == nil || got.URL != valid || ui.urlEntry.Text != "" {
+		t.Fatal("valid bare address was not queued normally")
+	}
+}
+
 func TestWorkspaceCoverColumn(t *testing.T) {
 	app := test.NewApp()
 	t.Cleanup(app.Quit)

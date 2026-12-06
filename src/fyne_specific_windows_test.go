@@ -19,13 +19,15 @@ func TestAuditNativeCorruptStatePreserved(t *testing.T) {
 		t.Skip("set COMIC_CAPTION_SMOKE_EXE for native persistence regression")
 	}
 	for name, raw := range map[string]string{
-		"truncated":     `{"tasks":[{"id":42,"title":"recoverable fixture"},`,
-		"future":        `{"version":999,"tasks":[],"futureArchive":{"recoverable":"new-format-only"}}`,
-		"null":          `null`,
-		"foreign":       `{"futureArchive":{"recoverable":"no version field"}}`,
-		"duplicate":     `{"tasks":[{"id":42,"title":"first fixture"},{"id":42,"title":"second fixture"}]}`,
-		"unicode_keys":  `{"version":5,"tasks":[{"id":42,"title":"keep original"}],"taſks":[]}`,
-		"missing_tasks": `{"version":5,"legacyTasks":[{"id":42,"title":"preserve original"}]}`,
+		"truncated":       `{"tasks":[{"id":42,"title":"recoverable fixture"},`,
+		"future":          `{"version":999,"tasks":[],"futureArchive":{"recoverable":"new-format-only"}}`,
+		"null":            `null`,
+		"foreign":         `{"futureArchive":{"recoverable":"no version field"}}`,
+		"duplicate":       `{"tasks":[{"id":42,"title":"first fixture"},{"id":42,"title":"second fixture"}]}`,
+		"unicode_keys":    `{"version":5,"tasks":[{"id":42,"title":"keep original"}],"taſks":[]}`,
+		"missing_tasks":   `{"version":5,"legacyTasks":[{"id":42,"title":"preserve original"}]}`,
+		"invalid_utf8":    `{"version":5,"tasks":[{"id":42,"downloadRoot":"D:/fixture/` + "\xff" + `/saved"}]}`,
+		"unpaired_escape": `{"version":5,"tasks":[{"id":42,"downloadRoot":"D:/fixture/\uD800/saved"}]}`,
 	} {
 		t.Run(name, func(t *testing.T) { assertNativeStatePreserved(t, binary, []byte(raw)) })
 	}

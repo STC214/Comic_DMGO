@@ -8,19 +8,23 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"golang.org/x/sys/windows"
 )
 
 const persistedAppStateVersion = 5
+const maxPersistedAppStateBytes = 64 << 20
 
 type persistedPoint struct {
 	X int32 `json:"x"`
@@ -109,17 +113,96 @@ func loadPersistedAppState() (*persistedAppState, error) {
 }
 
 func loadPersistedAppStateFromPath(path string) (*persistedAppState, error) {
-	data, err := os.ReadFile(path)
+	state, err := readPersistedAppState(path)
+	if os.IsNotExist(err) {
+		return nil, nil
+	}
+	return state, err
+}
+
+func readPersistedAppState(path string) (*persistedAppState, error) {
+	f, err := os.Open(path)
 	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, nil
-		}
 		return nil, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, errors.New("task state must be a regular file")
+	}
+	if info.Size() > maxPersistedAppStateBytes {
+		return nil, fmt.Errorf("task state exceeds the %d MiB size limit", maxPersistedAppStateBytes>>20)
+	}
+	// A file can grow after Stat; never accept a valid-looking prefix.
+	data, err := io.ReadAll(io.LimitReader(f, maxPersistedAppStateBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxPersistedAppStateBytes {
+		return nil, fmt.Errorf("task state exceeds the %d MiB size limit", maxPersistedAppStateBytes>>20)
 	}
 	return parsePersistedAppState(data)
 }
 
+// Local JSON edited on Windows may carry a UTF-8 BOM. Malformed characters
+// must not be silently replaced in paths before the next state save.
+func normalizeLocalJSONEncoding(data []byte) ([]byte, error) {
+	data = bytes.TrimPrefix(data, []byte("\xef\xbb\xbf"))
+	if !utf8.Valid(data) {
+		return nil, errors.New("JSON must use valid UTF-8")
+	}
+	if err := checkLocalJSONSurrogates(data); err != nil {
+		return nil, err
+	}
+	return data, nil
+}
+
+// encoding/json replaces unpaired UTF-16 escapes with U+FFFD, even when the
+// JSON bytes themselves are valid UTF-8. Leave other syntax checks to it.
+func checkLocalJSONSurrogates(data []byte) error {
+	inString := false
+	for i := 0; i < len(data); i++ {
+		switch data[i] {
+		case '"':
+			inString = !inString
+		case '\\':
+			if !inString || i+1 >= len(data) {
+				continue
+			}
+			start := i
+			i++ // An escaped quote or backslash is not a new token.
+			if data[i] != 'u' || len(data)-i < 5 {
+				continue
+			}
+			unit, err := strconv.ParseUint(string(data[i+1:i+5]), 16, 16)
+			if err != nil {
+				continue
+			}
+			i += 4
+			if unit < 0xD800 || unit > 0xDFFF {
+				continue
+			}
+			if unit < 0xDC00 && len(data)-i >= 7 && data[i+1] == '\\' && data[i+2] == 'u' {
+				next, err := strconv.ParseUint(string(data[i+3:i+7]), 16, 16)
+				if err == nil && next >= 0xDC00 && next <= 0xDFFF {
+					i += 6
+					continue
+				}
+			}
+			return fmt.Errorf("JSON contains an unpaired UTF-16 surrogate at byte %d", start+1)
+		}
+	}
+	return nil
+}
+
 func parsePersistedAppState(data []byte) (*persistedAppState, error) {
+	data, err := normalizeLocalJSONEncoding(data)
+	if err != nil {
+		return nil, err
+	}
 	var state *persistedAppState
 	if err := json.Unmarshal(data, &state); err != nil {
 		return nil, err
@@ -239,6 +322,14 @@ func savePersistedAppState(state *persistedAppState) error {
 		return nil
 	}
 	state.normalize()
+	enc, err := json.MarshalIndent(state, "", "  ")
+	if err != nil {
+		return err
+	}
+	// Do not replace a readable history with one this program cannot reopen.
+	if len(enc) > maxPersistedAppStateBytes {
+		return fmt.Errorf("task state exceeds the %d MiB size limit", maxPersistedAppStateBytes>>20)
+	}
 
 	path := persistedStatePath()
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
@@ -255,10 +346,6 @@ func savePersistedAppState(state *persistedAppState) error {
 		_ = os.Remove(tmpName)
 	}()
 
-	enc, err := json.MarshalIndent(state, "", "  ")
-	if err != nil {
-		return err
-	}
 	if _, err := tmp.Write(enc); err != nil {
 		return err
 	}

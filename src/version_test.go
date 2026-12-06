@@ -38,3 +38,22 @@ func TestDownloadSpeedTracker(t *testing.T) {
 		t.Fatalf("average speed=%q", got)
 	}
 }
+
+func TestDownloadSpeedIgnoresOutOfOrderByteCounts(t *testing.T) {
+	start := time.Unix(1000, 0)
+	tracker := newDownloadSpeedTracker(start)
+	tracker.Update(start.Add(500*time.Millisecond), 1024)
+	// Both events arrive before the next sample. The lower cumulative count
+	// can arrive later even though the byte counter itself never decreased.
+	tracker.Update(start.Add(600*time.Millisecond), 3072)
+	tracker.Update(start.Add(700*time.Millisecond), 2048)
+	if got := tracker.Average(start.Add(time.Second)); got != "平均 3.0 KB/s" {
+		t.Errorf("late callback lowered the recorded total: average=%q", got)
+	}
+	if got := tracker.Tick(start.Add(time.Second)); got != "实时 4.0 KB/s" {
+		t.Errorf("ticker did not use the latest byte count: speed=%q", got)
+	}
+	if got := tracker.Tick(start.Add(1500 * time.Millisecond)); got != "实时 0 B/s" {
+		t.Errorf("ticker did not show the idle rate: speed=%q", got)
+	}
+}

@@ -3,7 +3,9 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -94,6 +96,90 @@ func TestAdblockUpdateKeepsLastGoodCache(t *testing.T) {
 		!first.rules.blocks("https://ads.example.test", "image") {
 		t.Fatal("replacement or immutable snapshot failed")
 	}
+}
+
+func TestAdblockRejectsMalformedUTF8WithoutReplacingCache(t *testing.T) {
+	const oldRules = "||old-rules.test^\n"
+	const newRules = "\xef\xbb\xbf! 注释\n||new-rules.test^\n"
+	path := filepath.Join(t.TempDir(), "rules.txt")
+	if err := os.WriteFile(path, []byte(oldRules), 0600); err != nil {
+		t.Fatal(err)
+	}
+	store := &adblockStore{path: path}
+	baseline := store.current()
+	if baseline == nil {
+		t.Fatal("valid fixture cache was not loaded")
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/invalid" {
+			// A valid rule still parses if the corrupted trailing data is ignored.
+			_, _ = w.Write([]byte("||bad-replacement.test^\n! bad bytes: \xff\xfe\n"))
+			return
+		}
+		_, _ = w.Write([]byte(newRules))
+	}))
+	defer server.Close()
+	err := store.refresh(context.Background(), server.Client(), server.URL+"/invalid")
+	if err == nil || !strings.Contains(err.Error(), "UTF-8") {
+		t.Errorf("malformed update accepted or misdiagnosed: %v", err)
+	}
+	onDisk, readErr := os.ReadFile(path)
+	if readErr != nil || string(onDisk) != oldRules || store.current() != baseline {
+		t.Errorf("malformed update replaced last good cache: disk=%q err=%v", onDisk, readErr)
+	}
+	if err := store.refresh(context.Background(), server.Client(), server.URL+"/valid"); err != nil {
+		t.Fatalf("valid UTF-8 with BOM and non-ASCII comment rejected: %v", err)
+	}
+	reopened := (&adblockStore{path: path}).current()
+	if reopened == nil || !reopened.rules.blocks("https://new-rules.test/script", "script") {
+		t.Fatal("new valid rules did not survive reopening the cache")
+	}
+}
+
+type adblockEOFBody struct {
+	io.Reader
+	cancel context.CancelFunc
+}
+
+func (b adblockEOFBody) Read(p []byte) (int, error) {
+	n, err := b.Reader.Read(p)
+	if err == io.EOF {
+		b.cancel()
+	}
+	return n, err
+}
+
+func (adblockEOFBody) Close() error { return nil }
+
+type adblockTestTransport func(*http.Request) (*http.Response, error)
+
+func (f adblockTestTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestAdblockCancellationAtEOFKeepsLastGoodCache(t *testing.T) {
+	const oldRules = "||old-rules.test^\n"
+	const newRules = "||new-rules.test^\n"
+	dir := t.TempDir()
+	path := filepath.Join(dir, "rules.txt")
+	if err := os.WriteFile(path, []byte(oldRules), 0600); err != nil {
+		t.Fatal(err)
+	}
+	store := &adblockStore{path: path}
+	first := store.current()
+	if first == nil {
+		t.Fatal("fixture cache not loaded")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	client := &http.Client{Transport: adblockTestTransport(func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusOK, Body: adblockEOFBody{strings.NewReader(newRules), cancel}}, nil
+	})}
+	updateErr := store.refresh(ctx, client, "https://rules.example.test/list.txt")
+	got, readErr := os.ReadFile(path)
+	if !errors.Is(updateErr, context.Canceled) || readErr != nil || string(got) != oldRules || store.current() != first {
+		t.Fatalf("canceled update: result=%v, disk=%q, read=%v, active cache unchanged=%v",
+			updateErr, got, readErr, store.current() == first)
+	}
+	t.Logf("canceled update: result=%v, disk=%q, active cache unchanged=true", updateErr, got)
 }
 
 func TestAdblockOfficialSource(t *testing.T) {

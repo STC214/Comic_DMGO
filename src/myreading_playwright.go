@@ -23,6 +23,7 @@ type playwrightMyreadingBrowser struct {
 	cdp           playwright.CDPSession
 	process       *manualChromiumProcess
 	close         sync.Once
+	driverStop    sync.Once
 	interrupted   atomic.Bool
 	adblockPaused atomic.Bool
 	adblockHits   atomic.Uint64
@@ -121,7 +122,30 @@ func playwrightDriverReady(driver string) bool {
 	}
 	return true
 }
-func (b *playwrightMyreadingBrowser) Snapshot(ctx context.Context, target string) (myreadingSnapshot, error) {
+
+// The Playwright Go evaluation and CDP methods do not accept a context.
+// A browser exit alone may not release a request already queued in the
+// driver. Stop this task's own driver as well to close the transport.
+func (b *playwrightMyreadingBrowser) interruptOnContext(ctx context.Context) func() {
+	if b.process == nil || b.process.cmd == nil || b.process.cmd.Process == nil || ctx.Done() == nil {
+		return func() {}
+	}
+	done := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		defer close(done)
+		if b.interrupted.CompareAndSwap(false, true) {
+			_ = b.process.cmd.Process.Kill()
+			b.stopDriver()
+		}
+	})
+	return func() {
+		if !stop() {
+			<-done
+		}
+	}
+}
+
+func (b *playwrightMyreadingBrowser) Snapshot(ctx context.Context, target string) (result myreadingSnapshot, err error) {
 	select {
 	case <-ctx.Done():
 		return myreadingSnapshot{}, ctx.Err()
@@ -134,28 +158,19 @@ func (b *playwrightMyreadingBrowser) Snapshot(ctx context.Context, target string
 	if deadline, ok := ctx.Deadline(); ok {
 		timeoutMS = math.Max(1, math.Ceil(float64(time.Until(deadline))/float64(time.Millisecond)))
 	}
-	// Go bindings have no context-aware Evaluate. Interrupt pending browser
-	// work on expiry by stopping only the Chromium instance owned by this task.
-	if b.process != nil && b.process.cmd != nil && b.process.cmd.Process != nil {
-		interrupt := func() {
-			if b.interrupted.CompareAndSwap(false, true) {
-				_ = b.process.cmd.Process.Kill()
-			}
+	stop := b.interruptOnContext(ctx)
+	defer func() {
+		stop()
+		if cause := ctx.Err(); cause != nil {
+			result, err = myreadingSnapshot{}, cause
 		}
-		stop := context.AfterFunc(ctx, interrupt)
-		defer func() {
-			stop()
-			if ctx.Err() != nil {
-				interrupt()
-			}
-		}()
-	}
+	}()
 	b.adblockHost.set(target)
 	if _, err := b.page.Goto(target, playwright.PageGotoOptions{WaitUntil: playwright.WaitUntilStateDomcontentloaded, Timeout: playwright.Float(timeoutMS)}); err != nil {
 		return myreadingSnapshot{}, err
 	}
 	b.adblockHost.set(b.page.URL())
-	first, err := b.CurrentSnapshot(ctx)
+	first, err := b.currentSnapshot()
 	if err != nil {
 		return myreadingSnapshot{}, err
 	}
@@ -163,9 +178,9 @@ func (b *playwrightMyreadingBrowser) Snapshot(ctx context.Context, target string
 		return first, nil
 	}
 	_, _ = b.page.Evaluate(myreadingLoadImagesJS)
-	return b.CurrentSnapshot(ctx)
+	return b.currentSnapshot()
 }
-func (b *playwrightMyreadingBrowser) CurrentSnapshot(ctx context.Context) (myreadingSnapshot, error) {
+func (b *playwrightMyreadingBrowser) CurrentSnapshot(ctx context.Context) (result myreadingSnapshot, err error) {
 	select {
 	case <-ctx.Done():
 		return myreadingSnapshot{}, ctx.Err()
@@ -174,6 +189,17 @@ func (b *playwrightMyreadingBrowser) CurrentSnapshot(ctx context.Context) (myrea
 	if b.page == nil {
 		return myreadingSnapshot{}, errBrowserClosed
 	}
+	stop := b.interruptOnContext(ctx)
+	defer func() {
+		stop()
+		if cause := ctx.Err(); cause != nil {
+			result, err = myreadingSnapshot{}, cause
+		}
+	}()
+	return b.currentSnapshot()
+}
+
+func (b *playwrightMyreadingBrowser) currentSnapshot() (myreadingSnapshot, error) {
 	v, err := b.page.Evaluate(myreadingDOMSnapshotJS)
 	if err != nil {
 		return myreadingSnapshot{}, err
@@ -189,7 +215,7 @@ func (b *playwrightMyreadingBrowser) CurrentSnapshot(ctx context.Context) (myrea
 	return snap, nil
 }
 
-func (b *playwrightMyreadingBrowser) Resource(ctx context.Context, rawURL string, transferred func(int64)) ([]byte, string, error) {
+func (b *playwrightMyreadingBrowser) Resource(ctx context.Context, rawURL string, transferred func(int64)) (payload []byte, contentType string, err error) {
 	select {
 	case <-ctx.Done():
 		return nil, "", ctx.Err()
@@ -198,6 +224,13 @@ func (b *playwrightMyreadingBrowser) Resource(ctx context.Context, rawURL string
 	if b.page == nil {
 		return nil, "", errBrowserClosed
 	}
+	stop := b.interruptOnContext(ctx)
+	defer func() {
+		stop()
+		if cause := ctx.Err(); cause != nil {
+			payload, contentType, err = nil, "", cause
+		}
+	}()
 	if b.cdp != nil {
 		if _, err := b.cdp.Send("Network.enable", map[string]any{}); err != nil {
 			return nil, "", err
@@ -241,7 +274,7 @@ func (b *playwrightMyreadingBrowser) Resource(ctx context.Context, rawURL string
 	}, func() error {
 		var evaluateErr error
 		value, evaluateErr = b.page.Evaluate(`async (url) => {
-		const absolute = value => { try { return new URL(value || '', location.href).href; } catch (_) { return ''; } };
+		const absolute = value => { try { return value ? new URL(value, document.baseURI).href : ''; } catch (_) { return ''; } };
 		const attrs = el => ['data-src','data-lazy-src','data-original','src'].map(name => absolute(el.getAttribute(name)));
 		let image = Array.from(document.images).find(el => absolute(el.currentSrc) === url || attrs(el).includes(url));
 		let temporary = false;
@@ -255,7 +288,16 @@ func (b *playwrightMyreadingBrowser) Resource(ctx context.Context, rawURL string
 		image.removeAttribute('srcset'); image.removeAttribute('data-srcset'); image.removeAttribute('data-lazy-srcset');
 		image.src='data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==';
 		await new Promise(resolve => setTimeout(resolve, 30));
-		const loaded = await new Promise(resolve => { const timer=setTimeout(()=>resolve(false),30000); image.onload=()=>{clearTimeout(timer);resolve(image.naturalWidth>1)}; image.onerror=()=>{clearTimeout(timer);resolve(false)}; image.src=url; });
+		const loaded = await new Promise(resolve => {
+			const timer=setTimeout(()=>resolve(false),30000);
+			image.onload=()=>{
+				if (image.currentSrc !== url) return;
+				clearTimeout(timer);
+				resolve(image.naturalWidth > 0 && image.naturalHeight > 0);
+			};
+			image.onerror=()=>{clearTimeout(timer);resolve(false)};
+			image.src=url;
+		});
 		if (temporary) image.remove();
 		return loaded ? {ok:true} : {ok:false, error:'reader image load failed'};
 	}`, rawURL)
@@ -287,7 +329,7 @@ func (b *playwrightMyreadingBrowser) Resource(ctx context.Context, rawURL string
 	if length > maxMyreadingImageBytes || resourceBytes.Load() > maxMyreadingImageBytes {
 		return nil, "", fmt.Errorf("browser image exceeds size limit")
 	}
-	payload, err := response.Body()
+	payload, err = response.Body()
 	if len(payload) > maxMyreadingImageBytes {
 		return nil, "", fmt.Errorf("browser image exceeds size limit")
 	}
@@ -317,24 +359,31 @@ func (b *playwrightMyreadingBrowser) Close() {
 		return
 	}
 	b.close.Do(func() {
-		var stopOnce sync.Once
-		stopDriver := func() {
-			stopOnce.Do(func() {
-				if b.pw != nil {
-					_ = b.pw.Stop()
-				}
-			})
-		}
 		// A disconnected browser can leave CDP requests waiting for a reply.
 		// Limit graceful shutdown and stop the owned driver to release them.
-		limit := time.AfterFunc(2*time.Second, stopDriver)
+		limit := time.AfterFunc(2*time.Second, b.stopDriver)
 		if !b.interrupted.Load() && b.browser != nil {
+			// Close on an attached Playwright browser disconnects the client.
+			// Ask the Chromium process we launched to exit before disconnecting.
+			if b.process != nil {
+				if session, err := b.browser.NewBrowserCDPSession(); err == nil {
+					_, _ = session.Send("Browser.close", nil)
+				}
+			}
 			_ = b.browser.Close()
 		}
 		limit.Stop()
-		stopDriver()
+		b.stopDriver()
 		if b.process != nil {
 			b.process.Close()
+		}
+	})
+}
+
+func (b *playwrightMyreadingBrowser) stopDriver() {
+	b.driverStop.Do(func() {
+		if b.pw != nil {
+			_ = b.pw.Stop()
 		}
 	})
 }

@@ -9,6 +9,35 @@ import (
 	"strings"
 )
 
+// Leave enough space for a long Windows path, even with JSON escaping.
+const maxBrowserProfileMarkerBytes = 256 << 10
+
+func loadBrowserProfileReadyMarker(dir string) (*browserProfileReadyMarker, error) {
+	path := filepath.Join(dir, ".profile-ready")
+	raw, err := readPageJournalFile(path, maxBrowserProfileMarkerBytes)
+	if err != nil {
+		return nil, fmt.Errorf("read browser profile marker %q: %w", path, err)
+	}
+	if raw == nil {
+		return nil, nil
+	}
+	raw, err = normalizeLocalJSONEncoding(raw)
+	if err != nil {
+		return nil, fmt.Errorf("invalid browser profile marker %q: %w", path, err)
+	}
+	var marker browserProfileReadyMarker
+	if err := json.Unmarshal(raw, &marker); err != nil {
+		return nil, fmt.Errorf("invalid browser profile marker %q: %w", path, err)
+	}
+	if _, err := persistedStateFields(raw); err != nil {
+		return nil, fmt.Errorf("invalid browser profile marker %q: %w", path, err)
+	}
+	if strings.TrimSpace(marker.Source) == "" {
+		return nil, fmt.Errorf("browser profile marker %q has no source", path)
+	}
+	return &marker, nil
+}
+
 func browserProfileSwapPrefix(dst string) string {
 	key := sha256.Sum256([]byte(strings.ToLower(filepath.Base(dst))))
 	return fmt.Sprintf(".profile-swap-%x-", key[:8])
@@ -53,9 +82,11 @@ func recoverBrowserProfileSwap(dst string) error {
 		if !info.IsDir() {
 			return fmt.Errorf("unexpected profile backup at %q", candidate)
 		}
-		raw, err := readPageJournalFile(filepath.Join(candidate, ".profile-ready"), 4096)
-		var marker browserProfileReadyMarker
-		if err != nil || json.Unmarshal(raw, &marker) != nil || marker.Source == "" {
+		marker, err := loadBrowserProfileReadyMarker(candidate)
+		if err != nil {
+			return fmt.Errorf("unverified profile backup left at %q: %w", candidate, err)
+		}
+		if marker == nil {
 			return fmt.Errorf("unverified profile backup left at %q", candidate)
 		}
 		if previous != "" {

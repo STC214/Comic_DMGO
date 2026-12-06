@@ -27,7 +27,7 @@ func TestMyreadingConfigBoundsTaskDeadline(t *testing.T) {
 }
 
 func TestPageCommitResumesAfterProcessInterruption(t *testing.T) {
-	for _, cut := range []string{"before-moves", "after-record-backup", "after-image-backup", "after-image-publish", "after-record-publish", "unrelated-final"} {
+	for _, cut := range []string{"before-moves", "old-image-changed-before-moves", "old-image-missing-before-moves", "unrelated-final-before-moves", "after-record-backup", "after-image-backup", "legacy-after-image-backup", "after-image-publish", "after-record-publish", "unrelated-final"} {
 		t.Run(cut, func(t *testing.T) {
 			out := t.TempDir()
 			records := filepath.Join(out, ".comic-pages")
@@ -78,9 +78,62 @@ func TestPageCommitResumesAfterProcessInterruption(t *testing.T) {
 			if err := saveMyreadingPageIntent(dir, staged, out, marker, newName, oldName, nextSource); err != nil {
 				t.Fatal(err)
 			}
+			if cut == "legacy-after-image-backup" {
+				intentPath := filepath.Join(dir, pageIntentFile)
+				raw, err := os.ReadFile(intentPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var intent myreadingPageIntent
+				if err := json.Unmarshal(raw, &intent); err != nil {
+					t.Fatal(err)
+				}
+				intent.PriorRecordDigest = "" // Old journals did not store this field.
+				raw, err = json.Marshal(intent)
+				if err != nil {
+					t.Fatal(err)
+				}
+				write(intentPath, raw)
+			}
 			newRecord, err := os.ReadFile(stagedRecord)
 			if err != nil {
 				t.Fatal(err)
+			}
+			switch cut {
+			case "old-image-changed-before-moves", "old-image-missing-before-moves", "unrelated-final-before-moves":
+				intentPath := filepath.Join(dir, pageIntentFile)
+				intent, err := os.ReadFile(intentPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				other := []byte("unrelated image bytes")
+				switch cut {
+				case "old-image-changed-before-moves":
+					write(oldFile, other)
+				case "old-image-missing-before-moves":
+					move(oldFile, filepath.Join(out, "moved-by-user.jpg"))
+				case "unrelated-final-before-moves":
+					write(newFile, other)
+				}
+				if err := recoverMyreadingPageCommits(out, records); err == nil {
+					t.Errorf("unexpected successful cleanup of journal for %s", cut)
+				}
+				verify(intentPath, intent)
+				verify(stagedRecord, newRecord)
+				verify(marker, oldRecord)
+				switch cut {
+				case "old-image-changed-before-moves":
+					verify(oldFile, other)
+					missing(newFile)
+				case "old-image-missing-before-moves":
+					missing(oldFile)
+					missing(newFile)
+					verify(filepath.Join(out, "moved-by-user.jpg"), oldBytes)
+				case "unrelated-final-before-moves":
+					verify(oldFile, oldBytes)
+					verify(newFile, other)
+				}
+				return
 			}
 			if cut != "before-moves" {
 				move(marker, priorRecord)

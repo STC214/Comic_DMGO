@@ -16,6 +16,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 )
 
 const adblockURL = "https://raw.githubusercontent.com/TG-Twilight/AWAvenue-Ads-Rule/main/AWAvenue-Ads-Rule.txt"
@@ -28,8 +29,14 @@ type adblockRules struct {
 }
 
 func parseAdblockRules(data []byte) (*adblockRules, error) {
+	// Do not replace the last good cache with a readable prefix of a file
+	// whose remaining bytes were corrupted or decoded with the wrong encoding.
+	if !utf8.Valid(data) {
+		return nil, errors.New("rule file must use valid UTF-8")
+	}
 	r := &adblockRules{block: make(map[string]struct{}), allow: make(map[string]struct{})}
 	scan := bufio.NewScanner(bytes.NewReader(bytes.TrimPrefix(data, []byte{0xef, 0xbb, 0xbf})))
+	scan.Buffer(make([]byte, 4096), adblockMaxBytes+1)
 	for scan.Scan() {
 		line := strings.TrimSpace(scan.Text())
 		if date, ok := strings.CutPrefix(line, "!Update time:"); ok {
@@ -220,6 +227,9 @@ func (s *adblockStore) refresh(ctx context.Context, client *http.Client, source 
 	if err != nil {
 		return err
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	dir := filepath.Dir(s.path)
 	if err = os.MkdirAll(dir, 0755); err != nil {
 		return err
@@ -240,6 +250,11 @@ func (s *adblockStore) refresh(ctx context.Context, client *http.Client, source 
 		return err
 	}
 	now := time.Now()
+	// Publish both snapshots once the rename commits. Before that point a
+	// canceled refresh must leave the previous rules in use.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if err = os.Rename(f.Name(), s.path); err != nil {
 		return err
 	}

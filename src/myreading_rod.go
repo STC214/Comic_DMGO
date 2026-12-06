@@ -451,7 +451,7 @@ func (b *rodMyreadingBrowser) Resource(ctx context.Context, rawURL string, trans
 		<-eventsDone
 	}()
 	loaded, err := p.Eval(`async (url) => {
-		const absolute = value => { try { return new URL(value || '', location.href).href; } catch (_) { return ''; } };
+		const absolute = value => { try { return value ? new URL(value, document.baseURI).href : ''; } catch (_) { return ''; } };
 		const attrs = el => ['data-src','data-lazy-src','data-original','src'].map(name => absolute(el.getAttribute(name)));
 		let image = Array.from(document.images).find(el => absolute(el.currentSrc) === url || attrs(el).includes(url));
 		let temporary = false;
@@ -471,7 +471,12 @@ func (b *rodMyreadingBrowser) Resource(ctx context.Context, rawURL string, trans
 		await new Promise(resolve => setTimeout(resolve, 30));
 		const result = await new Promise(resolve => {
 			const timer = setTimeout(() => resolve({ok:false, error:'reader image load timeout'}), 30000);
-			image.onload = () => { clearTimeout(timer); resolve({ok:image.naturalWidth>1, error:image.naturalWidth>1?'':'empty reader image'}); };
+			image.onload = () => {
+				if (image.currentSrc !== url) return;
+				const ok = image.naturalWidth > 0 && image.naturalHeight > 0;
+				clearTimeout(timer);
+				resolve({ok, error:ok?'':'empty reader image'});
+			};
 			image.onerror = () => { clearTimeout(timer); resolve({ok:false, error:'reader image load failed'}); };
 			image.src = url;
 		});

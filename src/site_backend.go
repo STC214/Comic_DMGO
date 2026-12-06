@@ -448,15 +448,16 @@ func watchProgressFile(m *Manager, id int, progressFile string, stop <-chan stru
 			detail := downloadDetailForEvent(ev)
 			percent := downloadPhasePercent(ev.Stage, ev.Percent, ev.Done, ev.Total)
 			if stage == "done" {
-				if ev.Ok {
-					_ = m.setState(id, TaskDone, 1, detail)
-				} else {
-					_ = m.setState(id, TaskError, percent, detail)
-				}
+				averageSpeed := ""
 				if !speedStartedAt.IsZero() && downloadedBytes > 0 {
 					if elapsed := now.Sub(speedStartedAt).Seconds(); elapsed > 0 {
-						_ = m.setTaskSpeed(id, formatAverageByteRate(float64(downloadedBytes)/elapsed))
+						averageSpeed = formatAverageByteRate(float64(downloadedBytes) / elapsed)
 					}
+				}
+				if ev.Ok {
+					_ = m.setStateWithFinalSpeed(id, TaskDone, 1, detail, averageSpeed)
+				} else {
+					_ = m.setStateWithFinalSpeed(id, TaskError, percent, detail, averageSpeed)
 				}
 				if trace != nil {
 					log.Printf("%s progress done: %s", label, path)
@@ -468,7 +469,7 @@ func watchProgressFile(m *Manager, id int, progressFile string, stop <-chan stru
 	}
 }
 
-func (a siteAdapter) handleResult(m *Manager, id int, task Task, result map[string]any, fallbackOutput string) bool {
+func (a siteAdapter) handleResult(m *Manager, id int, task Task, result map[string]any, fallbackOutput, averageSpeed string) bool {
 	if a.name == "myreadingmanga" && isMyreadingVerificationResult(result) {
 		note := strings.TrimSpace(fmt.Sprint(result["note"]))
 		if note == "" {
@@ -568,7 +569,7 @@ func (a siteAdapter) handleResult(m *Manager, id int, task Task, result map[stri
 		log.Printf("%s thumbnail failed id=%d title=%s output=%s err=%v", a.name, id, thumbnailTitle, actualOutput, err)
 	}
 	summary := a.summary(result, fallbackOutput)
-	m.setState(id, TaskDone, 1, summary)
+	m.setStateWithFinalSpeed(id, TaskDone, 1, summary, averageSpeed)
 	finalTitle := displayTitle
 	if finalTitle == "" {
 		finalTitle = title
@@ -781,7 +782,7 @@ func (a siteAdapter) recoverMyreadingVerification(m *Manager, id int, task Task)
 		outputDir = trimmed
 	}
 	outputDir = taskScopedOutputDir(outputDir, task.ID)
-	completed := a.handleResult(m, id, task, result, outputDir)
+	completed := a.handleResult(m, id, task, result, outputDir, "")
 	if completed {
 		log.Printf("%s native browser recovery completed id=%d", a.name, id)
 	}
@@ -892,7 +893,7 @@ func (m *Manager) runSiteTask(id int, task Task, adapter siteAdapter) {
 		return
 	}
 
-	if !adapter.handleResult(m, id, task, result, outputDir) {
+	if !adapter.handleResult(m, id, task, result, outputDir, "") {
 		current, ok := m.taskCopy(id)
 		if ok && current.State == TaskWaitingVerification {
 			// Native verification reuses the content profile. Stop the headless worker

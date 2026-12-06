@@ -231,6 +231,27 @@ func TestSameComicPage(t *testing.T) {
 	}
 }
 
+func TestSameComicPageKeepsReaderEndpoint(t *testing.T) {
+	for _, tc := range []struct {
+		name, start, next string
+		want              bool
+	}{
+		{"explicit HTTPS default", "https://reader.example/work/", "https://reader.example:443/work/2/", true},
+		{"HTTP to HTTPS upgrade", "http://reader.example:80/work/", "https://reader.example/work/2/", true},
+		{"same custom port", "https://reader.example:8443/work/", "https://reader.example:8443/work/2/", true},
+		{"different service", "https://reader.example/work/", "https://reader.example:8443/work/2/", false},
+		{"different custom port", "https://reader.example:8443/work/", "https://reader.example:9443/work/2/", false},
+		{"default downgrade", "https://reader.example/work/", "http://reader.example/work/2/", false},
+		{"same port downgrade", "https://reader.example:8443/work/", "http://reader.example:8443/work/2/", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := sameComicPage(tc.start, tc.next); got != tc.want {
+				t.Fatalf("reader endpoint match=%t, want %t", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestMyreadingVerificationSnapshotDetection(t *testing.T) {
 	for _, title := range []string{"Just a moment...", "just a moment", "Attention Required! | Cloudflare"} {
 		if !isMyreadingVerificationSnapshot(myreadingSnapshot{Title: title}) {
@@ -323,7 +344,7 @@ func TestMyreadingSnapshotScopesImagesToRequestedContentRoot(t *testing.T) {
 	if strings.Contains(myreadingDOMSnapshotJS, "querySelector('article, main") {
 		t.Fatal("snapshot script still permits whole-article ad collection")
 	}
-	if !strings.Contains(myreadingDOMSnapshotJS, "document.querySelector('a[rel=\"next\"]") {
+	if !strings.Contains(myreadingDOMSnapshotJS, "document.querySelectorAll('a[rel=\"next\"]") {
 		t.Fatal("next-page lookup no longer remains document-scoped")
 	}
 }
@@ -474,6 +495,14 @@ func TestBrowserEnginesCollectReaderFixture(t *testing.T) {
 		_, _ = w.Write(testPNGBytes(t))
 	})
 	partial := testPNGBytes(t)
+	var narrowPNG bytes.Buffer
+	if err := png.Encode(&narrowPNG, image.NewRGBA(image.Rect(0, 0, 1, 3))); err != nil {
+		t.Fatal(err)
+	}
+	mux.HandleFunc("/narrow.png", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write(narrowPNG.Bytes())
+	})
 	mux.HandleFunc("/partial.png", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "image/png")
 		w.Header().Set("Content-Range", fmt.Sprintf("bytes 0-%d/%d", len(partial)-1, len(partial)+1024))
@@ -507,10 +536,10 @@ func TestBrowserEnginesCollectReaderFixture(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if snap.Title != "Fixture Comic" || len(snap.Images) != 1 || snap.Next == "" {
+			if snap.Title != "Fixture Comic" || len(snap.Images) != 1 || len(snap.NextURLs) != 1 {
 				t.Fatalf("snapshot=%+v", snap)
 			}
-			snap2, err := b.Snapshot(context.Background(), snap.Next)
+			snap2, err := b.Snapshot(context.Background(), snap.NextURLs[0])
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -544,6 +573,9 @@ func TestBrowserEnginesCollectReaderFixture(t *testing.T) {
 			}
 			if liveBytes <= 0 {
 				t.Fatal("browser resource did not report live network bytes")
+			}
+			if payload, _, err := b.Resource(context.Background(), srv.URL+"/narrow.png", nil); err != nil || !bytes.Equal(payload, narrowPNG.Bytes()) {
+				t.Errorf("valid one-pixel-wide browser resource: bytes=%d err=%v", len(payload), err)
 			}
 			if payload, _, err := b.Resource(context.Background(), srv.URL+"/partial.png", nil); err == nil || len(payload) != 0 {
 				t.Fatalf("partial browser response accepted: bytes=%d err=%v", len(payload), err)

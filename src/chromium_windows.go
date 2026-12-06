@@ -4,6 +4,7 @@ package main
 
 import (
 	"archive/zip"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -151,33 +152,40 @@ func resolveChromiumExecutableInDir(dir string) string {
 }
 
 func verifyChromiumExecutable(chromiumPath string) error {
+	return verifyChromiumExecutableWithin(chromiumPath, 30*time.Second)
+}
+
+func verifyChromiumExecutableWithin(chromiumPath string, timeout time.Duration) error {
+	return verifyChromiumExecutableContext(context.Background(), chromiumPath, timeout)
+}
+
+func verifyChromiumExecutableContext(parent context.Context, chromiumPath string, timeout time.Duration) error {
 	chromiumPath = resolveChromiumExecutablePath(chromiumPath)
 	if chromiumPath == "" {
 		return errors.New("chromium executable not found")
 	}
-	cmd := exec.Command(chromiumPath, "--version")
+	ctx, cancel := context.WithTimeout(parent, timeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, chromiumPath, "--version")
 	cmd.SysProcAttr = hiddenSysProcAttr()
-	cmd.Stdout = io.Discard
-	cmd.Stderr = io.Discard
-	done := make(chan error, 1)
-	go func() {
-		done <- cmd.Run()
-	}()
-	select {
-	case err := <-done:
-		if err != nil {
-			return fmt.Errorf("chromium verification failed: %w", err)
+	// Leave stdio at the Windows null device: no copy goroutines or pipes
+	// inherited by descendants can delay Wait after the probe exits.
+	if err := cmd.Run(); err != nil {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return errors.New("chromium verification timed out")
 		}
-		return nil
-	case <-time.After(30 * time.Second):
-		if cmd.Process != nil {
-			_ = cmd.Process.Kill()
+		if errors.Is(ctx.Err(), context.Canceled) {
+			return context.Canceled
 		}
-		return errors.New("chromium verification timed out")
+		return fmt.Errorf("chromium verification failed: %w", err)
 	}
+	return nil
 }
 
 var chromiumInstallMu sync.Mutex
+
+const chromiumInstallPrefix = ".chromium-install-"
+const chromiumPreviousDigest = "previous.sha256"
 
 func downloadChromiumToRuntime(runtimeRoot string) (string, error) {
 	if !chromiumInstallMu.TryLock() {
@@ -192,14 +200,19 @@ func downloadChromiumToRuntime(runtimeRoot string) (string, error) {
 	if err := os.MkdirAll(runtimeRoot, 0o755); err != nil {
 		return "", err
 	}
-	tempRoot, err := os.MkdirTemp(runtimeRoot, ".chromium-install-")
+	if restored, err := recoverChromiumInstall(targetRoot); err != nil || restored != "" {
+		return restored, err
+	}
+	tempRoot, err := os.MkdirTemp(runtimeRoot, chromiumInstallPrefix)
 	if err != nil {
 		return "", err
 	}
 	keepStaging := false
 	defer func() {
 		if !keepStaging {
-			_ = os.RemoveAll(tempRoot)
+			if err := removeChromiumInstallStaging(tempRoot, os.RemoveAll, time.Sleep); err != nil {
+				log.Printf("chromium installer cleanup left staging %q: %v", tempRoot, err)
+			}
 		}
 	}()
 
@@ -242,11 +255,131 @@ func downloadChromiumToRuntime(runtimeRoot string) (string, error) {
 		return "", err
 	}
 	backup := filepath.Join(tempRoot, "previous")
+	// Record the previous executable before moving the old directory.
+	if err := recordChromiumInstallBackup(targetRoot, tempRoot); err != nil {
+		return "", err
+	}
 	keepStaging, err = swapChromiumDir(targetRoot, chromeRoot, backup, os.Rename)
 	if err != nil {
 		return "", err
 	}
 	return filepath.Join(targetRoot, rel), nil
+}
+
+func removeChromiumInstallStaging(dir string, remove func(string) error, wait func(time.Duration)) error {
+	// Windows can briefly retain a new executable's file handle after the
+	// probe process exits. Retry only this invocation's staging directory.
+	const attempts = 6
+	var err error
+	for attempt := 0; attempt < attempts; attempt++ {
+		if err = remove(dir); err == nil {
+			return nil
+		}
+		if attempt+1 < attempts {
+			wait(200 * time.Millisecond)
+		}
+	}
+	return err
+}
+
+func recordChromiumInstallBackup(target, transaction string) error {
+	info, err := os.Lstat(target)
+	if os.IsNotExist(err) {
+		return nil // First installation.
+	}
+	if err != nil {
+		return err
+	}
+	if info.Mode().Type() != os.ModeDir {
+		return fmt.Errorf("unexpected Chromium installation at %q", target)
+	}
+	_, digest, err := chromiumBackupExecutable(target)
+	if err != nil || digest == "" {
+		return err // No executable to identify, so do not claim a recoverable backup.
+	}
+	f, err := os.OpenFile(filepath.Join(transaction, chromiumPreviousDigest), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return err
+	}
+	_, writeErr := io.WriteString(f, digest)
+	if writeErr == nil {
+		writeErr = f.Sync()
+	}
+	return errors.Join(writeErr, f.Close())
+}
+
+func chromiumBackupExecutable(root string) (relative, digest string, err error) {
+	executable := resolveChromiumExecutableInDir(root)
+	if executable == "" {
+		// Preserve errors for an invalid root chrome.exe, even if discovery
+		// did not consider it usable.
+		executable = filepath.Join(root, "chrome.exe")
+	}
+	digest, err = pageFileDigest(executable, maxChromiumSnapshotBytes)
+	if err != nil || digest == "" {
+		return "", digest, err
+	}
+	relative, err = filepath.Rel(root, executable)
+	if err != nil || !filepath.IsLocal(relative) {
+		return "", "", fmt.Errorf("invalid Chromium executable relative to %q", root)
+	}
+	return relative, digest, nil
+}
+
+// Restore only a single identified previous installation, never an unpacked
+// new candidate. The caller holds the installer lock.
+func recoverChromiumInstall(target string) (string, error) {
+	if _, err := os.Lstat(target); !os.IsNotExist(err) {
+		return "", err
+	}
+	parent := filepath.Dir(target)
+	entries, err := os.ReadDir(parent)
+	if err != nil {
+		return "", err
+	}
+	var backup, backupExecutable string
+	for _, entry := range entries {
+		if entry.Type() != os.ModeDir || !strings.HasPrefix(entry.Name(), chromiumInstallPrefix) {
+			continue
+		}
+		transaction := filepath.Join(parent, entry.Name())
+		candidate := filepath.Join(transaction, "previous")
+		info, err := os.Lstat(candidate)
+		if os.IsNotExist(err) {
+			continue // Stopped before moving the previous installation.
+		}
+		if err != nil {
+			return "", err
+		}
+		raw, err := readPageJournalFile(filepath.Join(transaction, chromiumPreviousDigest), 64)
+		if err != nil {
+			return "", fmt.Errorf("read Chromium backup identifier at %q: %w", transaction, err)
+		}
+		if raw == nil {
+			continue // Older installers did not identify their backups.
+		}
+		if info.Mode().Type() != os.ModeDir || !validPageDigest(string(raw)) {
+			return "", fmt.Errorf("invalid Chromium backup at %q", candidate)
+		}
+		if backup != "" {
+			return "", fmt.Errorf("multiple Chromium backups preserved at %q and %q", backup, candidate)
+		}
+		relative, digest, err := chromiumBackupExecutable(candidate)
+		if err != nil {
+			return "", fmt.Errorf("check Chromium backup at %q: %w", candidate, err)
+		}
+		if digest != string(raw) {
+			return "", fmt.Errorf("Chromium backup at %q does not match its identifier", candidate)
+		}
+		backup, backupExecutable = candidate, relative
+	}
+	if backup == "" {
+		return "", nil
+	}
+	if err := os.Rename(backup, target); err != nil {
+		return "", fmt.Errorf("restore Chromium backup from %q: %w", backup, err)
+	}
+	return filepath.Join(target, backupExecutable), nil
 }
 
 // Keep the backup on disk if the filesystem also refuses to restore it.
@@ -311,6 +444,59 @@ func isCompleteChromiumResponse(resp *http.Response) bool {
 }
 
 func chromiumSnapshotDownload(zipPath string, mirrors []string, revision string) error {
+	err := chromiumSnapshotDownloadAtRevision(zipPath, mirrors, revision)
+	if err == nil || isChromiumSnapshotLocalError(err) {
+		return err
+	}
+	// LAST_CHANGE and the package tree may be at different replication
+	// points on each mirror. After trying the preferred revision, use a
+	// mirror's own advertised revision rather than assuming it has that tarball.
+	preferredErr := err
+	for _, mirror := range mirrors {
+		target := []string{mirror}
+		alternate, revErr := chromiumSnapshotRevision(target)
+		if revErr != nil || alternate == revision {
+			continue
+		}
+		err = chromiumSnapshotDownloadAtRevision(zipPath, target, alternate)
+		if err == nil || isChromiumSnapshotLocalError(err) {
+			return err
+		}
+		preferredErr = errors.Join(preferredErr, fmt.Errorf("chromium mirror revision %s: %w", alternate, err))
+	}
+	return preferredErr
+}
+
+func isChromiumSnapshotLocalError(err error) bool {
+	var path *os.PathError
+	var link *os.LinkError
+	return errors.As(err, &path) || errors.As(err, &link)
+}
+
+const (
+	maxChromiumSnapshotBytes = 1 << 30
+	maxChromiumExpandedBytes = 3 << 30
+)
+
+var errChromiumSnapshotTooLarge = errors.New("chromium snapshot exceeds archive size limit")
+
+func copyChromiumSnapshot(dst io.Writer, src io.Reader, limit int64) error {
+	n, err := io.Copy(dst, io.LimitReader(src, limit))
+	if err != nil || n < limit {
+		return err
+	}
+	// Probe an exact-size body without writing any byte beyond the limit.
+	var extra [1]byte
+	if _, err = io.ReadFull(src, extra[:]); err == io.EOF {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return errChromiumSnapshotTooLarge
+}
+
+func chromiumSnapshotDownloadAtRevision(zipPath string, mirrors []string, revision string) error {
 	client := &http.Client{Timeout: 30 * time.Minute}
 	rel := fmt.Sprintf("/Win_x64/%s/chrome-win.zip", revision)
 	var validationErr error
@@ -338,17 +524,25 @@ func chromiumSnapshotDownload(zipPath string, mirrors []string, revision string)
 			_ = resp.Body.Close()
 			continue
 		}
+		if resp.ContentLength > maxChromiumSnapshotBytes {
+			validationErr = errChromiumSnapshotTooLarge
+			_ = resp.Body.Close()
+			continue
+		}
 		tmpPath := zipPath + ".tmp"
 		file, err := os.Create(tmpPath)
 		if err != nil {
 			_ = resp.Body.Close()
 			return err
 		}
-		_, copyErr := io.Copy(file, resp.Body)
+		copyErr := copyChromiumSnapshot(file, resp.Body, maxChromiumSnapshotBytes)
 		closeErr := file.Close()
 		_ = resp.Body.Close()
 		if copyErr != nil {
 			_ = os.Remove(tmpPath)
+			if errors.Is(copyErr, errChromiumSnapshotTooLarge) {
+				validationErr = copyErr
+			}
 			continue
 		}
 		if closeErr != nil {
@@ -378,6 +572,9 @@ func validateChromiumSnapshotZip(path string) error {
 		return err
 	}
 	defer reader.Close()
+	if err := checkChromiumExpandedSize(reader.File, maxChromiumExpandedBytes); err != nil {
+		return err
+	}
 	found := false
 	for _, entry := range reader.File {
 		if entry.Mode().IsRegular() && strings.EqualFold(filepath.Base(entry.Name), "chrome.exe") {
@@ -407,12 +604,28 @@ func validateChromiumSnapshotZip(path string) error {
 	return nil
 }
 
+func checkChromiumExpandedSize(files []*zip.File, remaining uint64) error {
+	for _, entry := range files {
+		if entry.FileInfo().IsDir() {
+			continue
+		}
+		if entry.UncompressedSize64 > remaining {
+			return errors.New("chromium snapshot exceeds expanded archive size limit")
+		}
+		remaining -= entry.UncompressedSize64
+	}
+	return nil
+}
+
 func unzipToDir(zipPath, dstDir string) error {
 	reader, err := zip.OpenReader(zipPath)
 	if err != nil {
 		return err
 	}
 	defer reader.Close()
+	if err := checkChromiumExpandedSize(reader.File, maxChromiumExpandedBytes); err != nil {
+		return err
+	}
 
 	for _, file := range reader.File {
 		targetPath, err := safeZipTargetPath(dstDir, file.Name)

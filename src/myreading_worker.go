@@ -16,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -25,13 +26,54 @@ import (
 )
 
 const myreadingDOMSnapshotJS = `() => {
-	const srcsetURL = (value) => {
-	  const item = (value || '').split(',').map(x => x.trim()).filter(Boolean).pop() || '';
-	  return item.split(/\s+/)[0] || '';
-	};
-  const pick = (el) => el.getAttribute('data-src') || el.getAttribute('data-lazy-src') ||
-	  el.getAttribute('data-original') || srcsetURL(el.getAttribute('data-srcset')) ||
-	  srcsetURL(el.getAttribute('data-lazy-srcset')) || el.currentSrc || srcsetURL(el.getAttribute('srcset')) || el.src || '';
+  const webURL = (value) => {
+    const raw = (value || '').trim();
+    if (!raw || raw.startsWith('#')) return '';
+    try {
+      const url = new URL(raw, document.baseURI);
+      return url.protocol === 'https:' || url.protocol === 'http:' ? url.href : '';
+    } catch (_) {
+      return '';
+    }
+  };
+  const srcsetURL = (value) => {
+    const input = value || '';
+    const space = /[\t\n\f\r ]/;
+    let pos = 0, selected = '';
+    while (pos < input.length) {
+      while (pos < input.length && (space.test(input[pos]) || input[pos] === ',')) pos++;
+      const start = pos;
+      // srcset commas inside a URL are not separators. Only trailing
+      // commas or those after descriptors separate candidates.
+      while (pos < input.length && !space.test(input[pos])) pos++;
+      const token = input.slice(start, pos);
+      if (!token) break;
+      const raw = token.replace(/,+$/, '');
+      if (raw === token) {
+        let parens = false;
+        while (pos < input.length) {
+          const ch = input[pos++];
+          if (ch === ',' && !parens) break;
+          if (ch === '(') parens = true;
+          if (ch === ')') parens = false;
+        }
+      }
+      const url = webURL(raw);
+      if (url) selected = url;
+    }
+    return selected;
+  };
+  const pick = (el) => {
+    for (const candidate of [
+      el.getAttribute('data-src'), el.getAttribute('data-lazy-src'), el.getAttribute('data-original'),
+      srcsetURL(el.getAttribute('data-srcset')), srcsetURL(el.getAttribute('data-lazy-srcset')),
+      el.currentSrc, srcsetURL(el.getAttribute('srcset')), el.getAttribute('src')
+    ]) {
+      const url = webURL(candidate);
+      if (url) return url;
+    }
+    return '';
+  };
   const contentSelectors = [
     '.entry-content',
     'html body.wp-singular.post-template-default.single.single-post.postid-1042843.single-format-standard.wp-theme-genesis.wp-child-theme-mrm.mrm\\_guest.full-width-content.genesis-breadcrumbs-hidden.genesis-footer-widgets-visible.wpdiscuz\\_7\\.6\\.68 div.site-container div.site-inner div.content-sidebar-wrap main.content article.post-1042843.post.type-post.status-publish.format-standard.has-post-thumbnail.category-pokemon-dj.lang-jp.genre-yaoi.artist-mizugi.entry div.entry-content'
@@ -42,23 +84,31 @@ const myreadingDOMSnapshotJS = `() => {
     if (root) break;
   }
   root = root || document.evaluate('/html/body/div[1]/div/div/main/article/div[1]', document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue;
-  const images = root ? [...root.querySelectorAll('img')].map(pick).filter(Boolean).map(x => new URL(x, location.href).href) : [];
-  const nextEl = document.querySelector('a[rel="next"], a.next, .post-page-numbers.next, .pagination a.next');
+  const images = root ? [...root.querySelectorAll('img')].map(pick).filter(Boolean) : [];
+  const nextURLs = new Set();
+  for (const link of document.querySelectorAll('a[rel="next"], a.next, .post-page-numbers.next, .pagination a.next')) {
+    if (link.getAttribute('aria-disabled') === 'true') continue;
+    const next = webURL(link.getAttribute('href'));
+    if (next) nextURLs.add(next);
+  }
   const text = (document.body && document.body.innerText || '').toLowerCase();
   const pageTitle = (document.title || '').trim();
-  const challenge = !!document.querySelector(
-    'iframe[src*="challenge"], input[name="cf-turnstile-response"], .cf-turnstile, #challenge-running, #challenge-stage, form#challenge-form, script[src*="/cdn-cgi/challenge-platform/"]'
+  const explicitChallenge = !!document.querySelector(
+    'iframe[src*="/cdn-cgi/challenge-platform/"], input[name="cf-turnstile-response"], .cf-turnstile, #challenge-running, #challenge-stage, form#challenge-form, script[src*="/cdn-cgi/challenge-platform/"]'
   ) || /^just a moment(?:\.{3})?$/i.test(pageTitle) ||
-    /attention required.*cloudflare/i.test(pageTitle) ||
+    /attention required.*cloudflare/i.test(pageTitle);
+  // Ordinary reader copy and iframe names can use these words too.
+  const weakChallenge = images.length === 0 && (
+    !!document.querySelector('iframe[src*="challenge"]') ||
     text.includes('verification required') || text.includes('verify you are human') ||
     text.includes('checking your browser') || text.includes('performing security verification') ||
-    text.includes('enable javascript and cookies to continue');
+    text.includes('enable javascript and cookies to continue'));
   return {
     url: location.href,
     title: (document.querySelector('h1.entry-title, article h1, main h1, h1') || {}).textContent || document.title || '',
     images,
-    next: nextEl ? new URL(nextEl.href, location.href).href : '',
-    verification: challenge
+    nextURLs: Array.from(nextURLs),
+    verification: explicitChallenge || weakChallenge
   };
 }`
 
@@ -90,7 +140,7 @@ type myreadingSnapshot struct {
 	URL          string   `json:"url"`
 	Title        string   `json:"title"`
 	Images       []string `json:"images"`
-	Next         string   `json:"next"`
+	NextURLs     []string `json:"nextURLs"`
 	Verification bool     `json:"verification"`
 }
 
@@ -195,15 +245,48 @@ const (
 	maxMyreadingPageTimeout  = 1800
 	maxMyreadingRetries      = 20
 	maxMyreadingRequestDelay = 60000
+	maxMyreadingConfigBytes  = 1 << 20
 )
+
+func readMyreadingConfigFile(path string) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, errors.New("configuration is not a regular file")
+	}
+	checkSize := errors.New("configuration exceeds 1 MiB")
+	if info.Size() > maxMyreadingConfigBytes {
+		return nil, checkSize
+	}
+	// Also cap a file that grows between Stat and Read.
+	data, err := io.ReadAll(io.LimitReader(f, maxMyreadingConfigBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxMyreadingConfigBytes {
+		return nil, checkSize
+	}
+	return data, nil
+}
 
 func loadMyreadingConfig() myreadingConfig {
 	cfg := myreadingConfig{Engine: "rod", MaxPages: 100, Retries: 3, RequestDelay: 250, PageTimeout: 90}
 	path := resourcePath("config.json")
-	if data, err := os.ReadFile(path); err == nil {
+	if data, err := readMyreadingConfigFile(path); err == nil {
 		parsed := &myreadingConfig{}
 		*parsed = cfg
-		if err := json.Unmarshal(data, &parsed); err != nil || parsed == nil {
+		data, configErr := normalizeLocalJSONEncoding(data)
+		if configErr == nil {
+			_, configErr = persistedStateFields(data)
+		}
+		if configErr != nil || json.Unmarshal(data, &parsed) != nil || parsed == nil {
 			// Avoid logging the configuration's values, which can include
 			// credentials in the proxy address.
 			log.Printf("invalid MyReading config %q; ignoring entire file and using defaults", path)
@@ -418,7 +501,7 @@ func (m *Manager) runGoMyreadingTask(id int, task Task, adapter siteAdapter) {
 		}
 		// Verification can redirect temporarily. Check the final reader URL
 		// after it has finished, before accepting any title or images.
-		if !sameComicPage(task.URL, snap.URL) {
+		if !sameComicPage(task.URL, snap.URL) || !sameComicPage(current, snap.URL) {
 			m.setState(id, TaskError, .15, fmt.Sprintf("reader page %d left the requested comic; download incomplete", pageNo))
 			return
 		}
@@ -452,13 +535,35 @@ func (m *Manager) runGoMyreadingTask(id int, task Task, adapter siteAdapter) {
 			return
 		}
 		m.setState(id, TaskRunning, minFloat(.45, .10+float64(pageNo)*.03), fmt.Sprintf("collected page %d, images %d", pageNo, len(images)))
-		next := strings.TrimSpace(snap.Next)
-		if strings.HasPrefix(next, "#") || (strings.Contains(next, "#") && canonicalTaskURL(next) == resolvedKey) {
-			next = ""
+		next := ""
+		repeatedNext := false
+		// The first "next" link can point to a different installment or a
+		// page already visited. Keep looking for a genuine forward link.
+		for _, raw := range snap.NextURLs {
+			candidate := strings.TrimSpace(raw)
+			if candidate == "" || strings.HasPrefix(candidate, "#") {
+				continue
+			}
+			candidateKey := canonicalTaskURL(candidate)
+			if strings.Contains(candidate, "#") && candidateKey == resolvedKey {
+				continue
+			}
+			// After an HTTP-to-HTTPS upgrade, keep later pages on HTTPS
+			// even though the originally submitted URL used HTTP.
+			if !sameComicPage(task.URL, candidate) || !sameComicPage(snap.URL, candidate) {
+				log.Printf("myreading ignored out-of-scope next page id=%d current=%s next=%s", id, current, candidate)
+				continue
+			}
+			if seenPages[candidateKey] {
+				repeatedNext = true
+				continue
+			}
+			next = candidate
+			break
 		}
-		if next != "" && !sameComicPage(task.URL, next) {
-			log.Printf("myreading ignored out-of-scope next page id=%d current=%s next=%s", id, current, next)
-			next = ""
+		if next == "" && repeatedNext {
+			m.setState(id, TaskError, .15, "reader pagination repeated a page; download incomplete")
+			return
 		}
 		current = next
 		if current != "" && pageNo < cfg.MaxPages && cfg.RequestDelay > 0 {
@@ -498,7 +603,6 @@ func (m *Manager) runGoMyreadingTask(id int, task Task, adapter siteAdapter) {
 	pauseMyreadingAdblock(browser, true)
 	cookies, _ := browser.Cookies(ctx)
 	speed := newDownloadSpeedTracker(time.Now())
-	var liveTransferred atomic.Int64
 	speedStop := make(chan struct{})
 	speedStopped := make(chan struct{})
 	go func() {
@@ -511,7 +615,7 @@ func (m *Manager) runGoMyreadingTask(id int, task Task, adapter siteAdapter) {
 				return
 			case now := <-ticker.C:
 				if !m.isStopped(id) {
-					if text := speed.Update(now, liveTransferred.Load()); text != "" {
+					if text := speed.Tick(now); text != "" {
 						m.setTaskSpeed(id, text)
 					}
 				}
@@ -533,22 +637,16 @@ func (m *Manager) runGoMyreadingTask(id int, task Task, adapter siteAdapter) {
 		}
 		m.setState(id, TaskRunning, downloadProgress(done), fmt.Sprintf("downloading images %d/%d", done, total))
 	}, func(transferred int64) {
-		liveTransferred.Store(transferred)
 		if text := speed.Update(time.Now(), transferred); text != "" {
 			m.setTaskSpeed(id, text)
 		}
 	})
 	close(speedStop)
 	<-speedStopped
+	averageSpeed := speed.Average(time.Now())
 	if err != nil {
-		if text := speed.Average(time.Now()); text != "" {
-			m.setTaskSpeed(id, text)
-		}
-		m.setState(id, TaskError, downloadProgress(downloaded), err.Error())
+		m.setStateWithFinalSpeed(id, TaskError, downloadProgress(downloaded), err.Error(), averageSpeed)
 		return
-	}
-	if text := speed.Average(time.Now()); text != "" {
-		m.setTaskSpeed(id, text)
 	}
 	control.ReleaseBrowser()
 	if releaseErr := quiesceBrowserProfile(profile); releaseErr != nil {
@@ -558,7 +656,7 @@ func (m *Manager) runGoMyreadingTask(id int, task Task, adapter siteAdapter) {
 	}
 	result := map[string]any{"ok": true, "worker": "go-" + cfg.Engine, "title": title, "display_title": title,
 		"output_dir": out, "expected_pages": len(images), "downloaded_pages": downloaded, "bytes": totalBytes}
-	adapter.handleResult(m, id, task, result, out)
+	adapter.handleResult(m, id, task, result, out, averageSpeed)
 	log.Printf("myreading Go engine complete id=%d engine=%s images=%d bytes=%d output=%s", id, cfg.Engine, downloaded, totalBytes, out)
 }
 
@@ -580,16 +678,28 @@ func (s *downloadSpeedTracker) Update(now time.Time, totalBytes int64) string {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if totalBytes < s.lastBytes {
+	// A callback can deliver its cumulative count after a newer callback,
+	// even before either count was used for a rate sample.
+	if totalBytes < s.bytes {
 		return ""
 	}
 	s.bytes = totalBytes
+	return s.sampleLocked(now)
+}
+
+func (s *downloadSpeedTracker) Tick(now time.Time) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.sampleLocked(now)
+}
+
+func (s *downloadSpeedTracker) sampleLocked(now time.Time) string {
 	elapsed := now.Sub(s.lastAt).Seconds()
-	delta := totalBytes - s.lastBytes
+	delta := s.bytes - s.lastBytes
 	if elapsed < 0.25 {
 		return ""
 	}
-	s.lastAt, s.lastBytes = now, totalBytes
+	s.lastAt, s.lastBytes = now, s.bytes
 	if delta == 0 {
 		return "实时 0 B/s"
 	}
@@ -630,7 +740,7 @@ func sameComicPage(initial, candidate string) bool {
 		return false
 	}
 	next, err := url.Parse(strings.TrimSpace(candidate))
-	if err != nil || (next.Scheme != "http" && next.Scheme != "https") || !strings.EqualFold(base.Hostname(), next.Hostname()) {
+	if err != nil || !myreadingReaderEndpointMatches(base, next) {
 		return false
 	}
 	basePath := strings.TrimSuffix(filepath.ToSlash(base.EscapedPath()), "/")
@@ -645,6 +755,28 @@ func sameComicPage(initial, candidate string) bool {
 	return root != "" && (nextPath == root || myreadingPageSuffix.ReplaceAllString(nextPath, "") == root)
 }
 
+func myreadingReaderEndpointMatches(base, next *url.URL) bool {
+	if (next.Scheme != "http" && next.Scheme != "https") || !strings.EqualFold(base.Hostname(), next.Hostname()) {
+		return false
+	}
+	if base.Scheme != next.Scheme {
+		// Permit ordinary upgrades, not a downgrade or a move to another
+		// service sharing the hostname.
+		return base.Scheme == "http" && next.Scheme == "https" &&
+			(base.Port() == "" || base.Port() == "80") && (next.Port() == "" || next.Port() == "443")
+	}
+	port := func(u *url.URL) string {
+		if explicit := u.Port(); explicit != "" {
+			return explicit
+		}
+		if u.Scheme == "https" {
+			return "443"
+		}
+		return "80"
+	}
+	return port(base) == port(next)
+}
+
 func newMyreadingBrowser(engine, bin, profile string, headless bool, proxy string) (myreadingBrowser, error) {
 	if engine == "playwright" {
 		return newPlaywrightMyreadingBrowser(bin, profile, headless, proxy)
@@ -656,7 +788,7 @@ var createMyreadingBrowser = newMyreadingBrowser
 
 func normalizeImageURL(raw string) string {
 	u, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+	if err != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") {
 		return ""
 	}
 	// The fragment is not part of the HTTP request for a raster image.
@@ -756,6 +888,32 @@ type myreadingPageRecord struct {
 	Validation int    `json:",omitempty"`
 }
 
+func (r *myreadingPageRecord) UnmarshalJSON(raw []byte) error {
+	// The default fixed-array decoder silently pads short arrays, drops
+	// extra entries, and decodes null elements as zero. A source digest
+	// must have exactly the bytes that were recorded.
+	type wireRecord myreadingPageRecord
+	var decoded myreadingPageRecord
+	wire := struct {
+		*wireRecord
+		Source []*uint8
+	}{wireRecord: (*wireRecord)(&decoded)}
+	if err := json.Unmarshal(raw, &wire); err != nil {
+		return err
+	}
+	if len(wire.Source) != len(decoded.Source) {
+		return errors.New("invalid page record source length")
+	}
+	for i, b := range wire.Source {
+		if b == nil {
+			return errors.New("null byte in page record source")
+		}
+		decoded.Source[i] = *b
+	}
+	*r = decoded
+	return nil
+}
+
 const maxMyreadingPageRecordBytes = 1024
 const myreadingImageValidationVersion = 3
 
@@ -818,6 +976,27 @@ func validateMyreadingImageResponse(status int, hasContentRange bool) error {
 	return nil
 }
 
+const maxMyreadingRetryWait = time.Minute
+
+func myreadingRetryWait(value string, now time.Time, attempt int) (delay time.Duration, retry bool) {
+	value = strings.TrimSpace(value)
+	if value != "" && strings.IndexFunc(value, func(r rune) bool { return r < '0' || r > '9' }) < 0 {
+		seconds, err := strconv.ParseUint(value, 10, 64)
+		if err != nil || seconds > uint64(maxMyreadingRetryWait/time.Second) {
+			return 0, false
+		}
+		return time.Duration(seconds) * time.Second, true
+	}
+	if at, err := http.ParseTime(value); err == nil {
+		delay := at.Sub(now)
+		if delay < 0 {
+			delay = 0
+		}
+		return delay, delay <= maxMyreadingRetryWait
+	}
+	return time.Duration(attempt) * 300 * time.Millisecond, true
+}
+
 func myreadingFallbackProxy(raw string) (*http.Transport, error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
@@ -876,7 +1055,13 @@ func downloadMyreadingImagesFromPages(ctx context.Context, browser myreadingBrow
 		if err != nil || u.Hostname() == "" {
 			continue
 		}
-		byHost[u.String()] = append(byHost[u.String()], &http.Cookie{Name: c.Name, Value: c.Value, Path: c.Path, Domain: c.Domain, Secure: c.Secure})
+		// Chromium serializes host-only cookies without a leading dot.
+		// In Go's jar any explicit Domain is shared with subdomains.
+		cookieDomain := ""
+		if strings.HasPrefix(c.Domain, ".") {
+			cookieDomain = c.Domain
+		}
+		byHost[u.String()] = append(byHost[u.String()], &http.Cookie{Name: c.Name, Value: c.Value, Path: c.Path, Domain: cookieDomain, Secure: c.Secure})
 	}
 	for raw, cs := range byHost {
 		u, _ := url.Parse(raw)
@@ -979,6 +1164,9 @@ func downloadMyreadingImagesFromPages(ctx context.Context, browser myreadingBrow
 			resp, err := client.Do(req)
 			if err != nil {
 				last = err
+				if attempt == retries {
+					break // There is no subsequent request to delay.
+				}
 				select {
 				case <-ctx.Done():
 					return i, totalBytes, ctx.Err()
@@ -991,6 +1179,18 @@ func downloadMyreadingImagesFromPages(ctx context.Context, browser myreadingBrow
 				resp.Body.Close()
 				if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
 					break
+				}
+				if attempt < retries && (resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable) {
+					delay, retry := myreadingRetryWait(resp.Header.Get("Retry-After"), time.Now(), attempt)
+					if !retry {
+						last = fmt.Errorf("%w; server asks to retry later", responseErr)
+						break
+					}
+					select {
+					case <-ctx.Done():
+						return i, totalBytes, ctx.Err()
+					case <-time.After(delay):
+					}
 				}
 				continue
 			}
@@ -1117,6 +1317,15 @@ func replaceMyreadingPage(ctx context.Context, staged, out, recordPath, name, ol
 		return err
 	}
 	final := filepath.Join(out, name)
+	if oldName != "" {
+		if _, err := os.Lstat(filepath.Join(out, oldName)); errors.Is(err, os.ErrNotExist) {
+			// A record pointing to a missing file does not establish ownership
+			// of any other file for this page. Compare before adopting it.
+			oldName = ""
+		} else if err != nil {
+			return err
+		}
+	}
 	if oldName == "" {
 		candidate, err := findUnrecordedMyreadingPage(out, name)
 		if err != nil {

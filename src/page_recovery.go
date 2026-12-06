@@ -92,12 +92,18 @@ func writeMyreadingPageRecord(ctx context.Context, recordPath string, record myr
 }
 
 type myreadingPageIntent struct {
-	Page      int
-	Next      myreadingPageRecord
-	NewDigest string
-	OldName   string
-	OldDigest string
-	HadRecord bool
+	Page              int
+	Next              myreadingPageRecord
+	NewDigest         string
+	OldName           string
+	OldDigest         string
+	HadRecord         bool
+	PriorRecordDigest string `json:",omitempty"` // absent in journals written by older versions
+}
+
+func pageRecordDigest(raw []byte) string {
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])
 }
 
 func validPageDigest(s string) bool {
@@ -161,6 +167,9 @@ func saveMyreadingPageIntent(dir, staged, out, recordPath, name, oldName string,
 		return err
 	}
 	intent.HadRecord = prior != nil
+	if intent.HadRecord {
+		intent.PriorRecordDigest = pageRecordDigest(prior)
+	}
 	marker, err := json.Marshal(intent.Next)
 	if err != nil {
 		return err
@@ -256,7 +265,8 @@ func recoverMyreadingPageCommit(out, recordDir, dir string) error {
 	}
 	if !validName(i.Next.Name) || i.Next.Source == ([32]byte{}) || !validPageDigest(i.NewDigest) ||
 		(i.Next.Digest != "" && i.Next.Digest != i.NewDigest) ||
-		(i.OldName != "" && !validName(i.OldName)) || (i.OldDigest != "" && (i.OldName == "" || !validPageDigest(i.OldDigest))) {
+		(i.OldName != "" && !validName(i.OldName)) || (i.OldDigest != "" && (i.OldName == "" || !validPageDigest(i.OldDigest))) ||
+		(i.PriorRecordDigest != "" && (!i.HadRecord || !validPageDigest(i.PriorRecordDigest))) {
 		return errors.New("unsafe page journal")
 	}
 	path := filepath.Join(recordDir, fmt.Sprintf("%04d.json", i.Page))
@@ -276,6 +286,9 @@ func recoverMyreadingPageCommit(out, recordDir, dir string) error {
 	}
 	if prior != nil && !i.HadRecord {
 		return errors.New("saved record was not part of the commit intent")
+	}
+	if prior != nil && i.PriorRecordDigest != "" && pageRecordDigest(prior) != i.PriorRecordDigest {
+		return errors.New("saved record does not match commit intent")
 	}
 	if backed != "" && (i.OldDigest == "" || backed != i.OldDigest) {
 		return errors.New("saved image does not match commit intent")
@@ -308,7 +321,26 @@ func recoverMyreadingPageCommit(out, recordDir, dir string) error {
 		if !i.HadRecord || (valid && r == i.Next && (i.OldName != i.Next.Name || digest != i.OldDigest)) {
 			return errors.New("current record or page does not match the commit intent")
 		}
+		if i.PriorRecordDigest != "" && pageRecordDigest(live) != i.PriorRecordDigest {
+			return errors.New("current record does not match the original record in the commit intent")
+		}
 		// The process stopped before moving the old record (or after restoration).
+		// Keep the journal if the images contradict that state, even when the record agrees.
+		original := digest
+		if i.OldName != i.Next.Name {
+			if digest != "" {
+				return errors.New("new image path conflicts with an interrupted commit")
+			}
+			if i.OldName != "" {
+				original, err = pageFileDigest(filepath.Join(out, i.OldName), 0)
+				if err != nil {
+					return err
+				}
+			}
+		}
+		if original != i.OldDigest {
+			return errors.New("original image is missing or changed")
+		}
 		return cleanMyreadingPageCommit(dir)
 	}
 	if digest == i.NewDigest {

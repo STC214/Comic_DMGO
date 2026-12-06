@@ -16,9 +16,12 @@ func TestReaderIdentity(t *testing.T) {
 	const work = "https://myreadingmanga.info/reader-identity/"
 	const first = "/page.png?image=1"
 	const second = "/page.png?image=2"
+	const third = "/page.png?image=3"
 	page := func(url, next string, images ...string) myreadingSnapshot {
-		return myreadingSnapshot{URL: url, Title: "Reader identity", Images: images, Next: next}
+		return myreadingSnapshot{URL: url, Title: "Reader identity", Images: images, NextURLs: []string{next}}
 	}
+	multipleNext := page(work+"2/", work+"2/", second)
+	multipleNext.NextURLs = append(multipleNext.NextURLs, work+"#top", work+"3/")
 	for _, tc := range []struct {
 		name         string
 		pages        []myreadingSnapshot
@@ -32,6 +35,16 @@ func TestReaderIdentity(t *testing.T) {
 		{"nonreader subpath after navigation", []myreadingSnapshot{
 			page(work, work+"2/", first), page(work+"unrelated/", "", second),
 		}, nil, "left the requested comic"},
+		{"same host different port after navigation", []myreadingSnapshot{
+			page(work, work+"2/", first),
+			page("https://myreadingmanga.info:8443/reader-identity/2/", "", second),
+		}, nil, "left the requested comic"},
+		{"same host different port next link", []myreadingSnapshot{
+			page(work, "https://myreadingmanga.info:8443/reader-identity/2/", first),
+		}, []string{first}, ""},
+		{"HTTPS reader ignores HTTP next link", []myreadingSnapshot{
+			page(work, "http://myreadingmanga.info/reader-identity/2/", first),
+		}, []string{first}, ""},
 		{"missing final address", []myreadingSnapshot{page("", "", first)}, nil, "left the requested comic"},
 		{"canonical redirect and final anchor", []myreadingSnapshot{
 			page(work, work+"2/", first),
@@ -44,6 +57,9 @@ func TestReaderIdentity(t *testing.T) {
 		{"real pagination cycle", []myreadingSnapshot{
 			page(work, work+"2/", first), page(work+"2/", work+"#top", second),
 		}, nil, "repeated a page"},
+		{"stale next links before a genuine next page", []myreadingSnapshot{
+			page(work, work+"2/", first), multipleNext, page(work+"3/", "", third),
+		}, []string{first, second, third}, ""},
 		{"redirect loop to previously visited page", []myreadingSnapshot{
 			page(work, work+"2/", first), page(work, "", second),
 		}, nil, "repeated a page"},
