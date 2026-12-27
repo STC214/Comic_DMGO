@@ -32,6 +32,7 @@ import (
 	"fyne.io/fyne/v2/dialog"
 	"fyne.io/fyne/v2/driver"
 	"fyne.io/fyne/v2/driver/desktop"
+	"fyne.io/fyne/v2/layout"
 	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
 	"github.com/lxn/win"
@@ -58,7 +59,7 @@ func (t *fyneComicTheme) Color(name fyne.ThemeColorName, variant fyne.ThemeVaria
 	case theme.ColorNameButton:
 		return color.NRGBA{R: 37, G: 49, B: 69, A: 255}
 	case theme.ColorNameDisabled:
-		return color.NRGBA{R: 90, G: 94, B: 102, A: 255}
+		return color.NRGBA{R: 129, G: 141, B: 157, A: 255}
 	case theme.ColorNameDisabledButton:
 		return color.NRGBA{R: 44, G: 47, B: 54, A: 255}
 	case theme.ColorNameError:
@@ -222,22 +223,9 @@ type fyneUI struct {
 	concurrencyEntry  *widget.Entry
 	taskList          *widget.List
 
-	queuedValue  *widget.Label
-	runningValue *widget.Label
-	doneValue    *widget.Label
-	errorValue   *widget.Label
-
-	opsValue1 *widget.Label
-	opsValue2 *widget.Label
-
-	adSource  *widget.Label
-	adURL     *widget.Label
-	adDate    *widget.Label
-	adPattern *widget.Label
-	adReady   *widget.Label
-
-	themeValue1 *widget.Label
-	themeValue2 *widget.Label
+	queueMetrics   [5]*widget.Label
+	selectionLabel *widget.Label
+	emptyTasks     fyne.CanvasObject
 
 	addBtn            *widget.Button
 	clearBtn          *widget.Button
@@ -266,9 +254,7 @@ type fyneUI struct {
 	taskRangeDragAppend bool
 	taskRangeDragLast   int
 	taskRangeDragSelect bool
-	lastAdblockSig      string
 	adblockUpdating     atomic.Bool
-	lastStatusSig       string
 
 	refreshPending  atomic.Bool
 	refreshMu       sync.Mutex
@@ -454,30 +440,10 @@ func (ui *fyneUI) stopAutoPersistLoop() {
 }
 
 func (ui *fyneUI) buildUI() {
-	ui.opsValue1 = widget.NewLabel("\u961f\u5217 0 | \u8fd0\u884c 0 | \u5b8c\u6210 0 | \u5931\u8d25 0")
-	ui.opsValue2 = widget.NewLabel("\u65e5\u5fd7 0 | \u6392\u961f 0")
-	ui.adSource = widget.NewLabel("-")
-	ui.adURL = widget.NewLabel("-")
-	ui.adDate = widget.NewLabel("-")
-	ui.adPattern = widget.NewLabel("-")
-	ui.adReady = widget.NewLabel("\u672a\u52a0\u8f7d")
-	ui.themeValue1 = widget.NewLabel("\u6df1\u8272\u684c\u9762\u4e3b\u9898")
-	ui.themeValue2 = widget.NewLabel("Go + Fyne \u7a97\u53e3")
-	ui.statusLabel = widget.NewLabel("\u5c31\u7eea")
-	ui.statusLabel.Wrapping = fyne.TextWrapWord
-	ui.opsValue1.TextStyle = fyne.TextStyle{Bold: true}
-	ui.opsValue2.TextStyle = fyne.TextStyle{Bold: true}
-	ui.adSource.TextStyle = fyne.TextStyle{Bold: true}
-	ui.adURL.TextStyle = fyne.TextStyle{Bold: true}
-	ui.adDate.TextStyle = fyne.TextStyle{Bold: true}
-	ui.adPattern.TextStyle = fyne.TextStyle{Bold: true}
-	ui.adReady.TextStyle = fyne.TextStyle{Bold: true}
-	ui.themeValue1.TextStyle = fyne.TextStyle{Bold: true}
-	ui.themeValue2.TextStyle = fyne.TextStyle{Bold: true}
-	ui.statusLabel.TextStyle = fyne.TextStyle{Bold: true}
+	ui.statusLabel = widget.NewLabel("就绪")
 
 	ui.urlEntry = widget.NewEntry()
-	ui.urlEntry.SetPlaceHolder("\u8bf7\u8f93\u5165\u6f2b\u753b URL")
+	ui.urlEntry.SetPlaceHolder("粘贴 MyReading 网址，按 Enter 添加")
 	ui.urlEntry.OnSubmitted = func(_ string) {
 		ui.addTaskFromInput()
 	}
@@ -559,14 +525,16 @@ func (ui *fyneUI) buildUI() {
 	topBar := container.NewVBox(ui.caption, ui.makeTopBar())
 	statusBar := ui.makeStatusBar()
 	ui.root = container.NewBorder(topBar, statusBar, nil, nil, container.NewPadded(ui.pageHolder))
+	ui.refreshSummaryMulti(ui.snapshot)
+	ui.refreshTaskButtonsMulti()
 }
 
 func (ui *fyneUI) makeTopBar() fyne.CanvasObject {
 	buttons := []fyne.CanvasObject{
 		widget.NewButtonWithIcon("下载目录", theme.FolderOpenIcon(), func() { ui.showDownloadRootDialog() }),
 		widget.NewButtonWithIcon("并发数", theme.SettingsIcon(), func() { ui.showConcurrencyDialog() }),
-		widget.NewButtonWithIcon("更新广告拦截规则", theme.ViewRefreshIcon(), func() { ui.updateAdblockRulesFromMenu() }),
-		widget.NewButtonWithIcon("导入历史记录", theme.HistoryIcon(), func() { ui.showImportHistoryDialog() }),
+		widget.NewButtonWithIcon("更新拦截规则", theme.ViewRefreshIcon(), func() { ui.updateAdblockRulesFromMenu() }),
+		widget.NewButtonWithIcon("导入历史", theme.HistoryIcon(), func() { ui.showImportHistoryDialog() }),
 	}
 	return workspacePanel(container.NewHBox(buttons...))
 }
@@ -578,7 +546,7 @@ func (ui *fyneUI) makeStatusBar() fyne.CanvasObject {
 	versionLabel := widget.NewLabel(appVersionLabel())
 	versionLabel.Alignment = fyne.TextAlignTrailing
 	versionLabel.TextStyle = fyne.TextStyle{Monospace: true}
-	return workspacePanel(container.NewBorder(nil, nil, widget.NewLabel("状态"), versionLabel, ui.statusLabel))
+	return workspacePanel(container.NewBorder(nil, nil, widget.NewLabel("操作反馈"), versionLabel, ui.statusLabel))
 }
 
 func (ui *fyneUI) makeBasePage() fyne.CanvasObject {
@@ -590,9 +558,42 @@ func (ui *fyneUI) makeBasePage() fyne.CanvasObject {
 		heading("新建下载任务"),
 		container.NewBorder(nil, nil, nil, ui.addBtn, ui.urlEntry),
 	))
-	listHeader := container.NewBorder(nil, nil, container.NewHBox(widget.NewIcon(theme.ListIcon()), heading("任务列表")), ui.clearBtn)
-	tasks := workspacePanel(container.NewBorder(listHeader, actionRow, nil, nil, ui.taskList))
-	return container.NewBorder(input, nil, nil, nil, tasks)
+	ui.selectionLabel = widget.NewLabel("未选择任务")
+	ui.selectionLabel.Truncation = fyne.TextTruncateEllipsis
+	ui.selectionLabel.Alignment = fyne.TextAlignTrailing
+	listTitle := container.NewHBox(widget.NewIcon(theme.ListIcon()), heading("任务列表"))
+	listHeader := container.NewBorder(nil, nil, listTitle, ui.clearBtn, ui.selectionLabel)
+	emptyTitle := widget.NewLabelWithStyle("还没有下载任务", fyne.TextAlignCenter, fyne.TextStyle{Bold: true})
+	emptyHint := widget.NewLabelWithStyle("在上方粘贴网址，或导入历史记录。", fyne.TextAlignCenter, fyne.TextStyle{})
+	ui.emptyTasks = container.NewCenter(container.NewVBox(emptyTitle, emptyHint))
+	ui.updateEmptyTasks()
+	tasks := workspacePanel(container.NewBorder(listHeader, actionRow, nil, nil, container.NewStack(ui.taskList, ui.emptyTasks)))
+	return container.NewBorder(container.NewVBox(input, ui.makeQueueOverview()), nil, nil, nil, tasks)
+}
+
+func (ui *fyneUI) makeQueueOverview() fyne.CanvasObject {
+	items := []struct {
+		label  string
+		accent color.NRGBA
+	}{
+		{"等待", color.NRGBA{R: 144, G: 173, B: 207, A: 255}},
+		{"下载中", color.NRGBA{R: 126, G: 181, B: 255, A: 255}},
+		{"暂停/验证", color.NRGBA{R: 242, G: 195, B: 120, A: 255}},
+		{"完成", color.NRGBA{R: 122, G: 218, B: 173, A: 255}},
+		{"失败", color.NRGBA{R: 255, G: 158, B: 168, A: 255}},
+	}
+	cards := make([]fyne.CanvasObject, 0, len(items))
+	for i, item := range items {
+		value := widget.NewLabelWithStyle("0", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
+		value.SizeName = theme.SizeNameHeadingText
+		value.Truncation = fyne.TextTruncateEllipsis
+		ui.queueMetrics[i] = value
+		marker := canvas.NewRectangle(item.accent)
+		marker.CornerRadius = 3
+		marker.SetMinSize(fyne.NewSize(3, 0))
+		cards = append(cards, workspacePanel(container.NewBorder(nil, nil, marker, nil, container.NewVBox(widget.NewLabel(item.label), value))))
+	}
+	return container.NewGridWithColumns(len(cards), cards...)
 }
 
 func workspacePanel(content fyne.CanvasObject) fyne.CanvasObject {
@@ -600,7 +601,7 @@ func workspacePanel(content fyne.CanvasObject) fyne.CanvasObject {
 	surface.CornerRadius = 8
 	surface.StrokeColor = color.NRGBA{R: 55, G: 70, B: 95, A: 255}
 	surface.StrokeWidth = 1
-	return container.NewStack(surface, container.NewPadded(content))
+	return container.NewStack(surface, container.New(layout.NewCustomPaddedLayout(6, 6, 8, 8), content))
 }
 
 func (ui *fyneUI) keyValueRow(key string, value *widget.Label) fyne.CanvasObject {
@@ -1747,10 +1748,8 @@ func (ui *fyneUI) refresh() {
 	snapshot := ui.manager.Snapshot()
 	stateChanged := !samePersistedTaskSnapshot(ui.snapshot, snapshot)
 	ui.snapshot = snapshot
-	ui.applySnapshot(snapshot)
 	ui.handleAutoRetry(snapshot)
 	ui.refreshTaskList(snapshot)
-	ui.refreshAdblock(snapshot)
 	ui.refreshSummaryMulti(snapshot)
 	ui.refreshTaskButtonsMulti()
 	if stateChanged {
@@ -2136,60 +2135,49 @@ func validPersistedRect(rect persistedRect) bool {
 	return width >= 300 && width <= math.MaxInt32 && height >= 200 && height <= math.MaxInt32
 }
 
-func (ui *fyneUI) applySnapshot(snapshot AppState) {
-	ui.opsValue1.SetText(fmt.Sprintf("\u961f\u5217 %d | \u8fd0\u884c %d | \u5b8c\u6210 %d | \u5931\u8d25 %d", snapshot.Counts.Queued, snapshot.Counts.Running, snapshot.Counts.Done, snapshot.Counts.Error))
-	ui.opsValue2.SetText(fmt.Sprintf("\u65e5\u5fd7 %d | \u6392\u961f %d", len(snapshot.Logs), snapshot.Queue))
-	ui.themeValue1.SetText("\u6df1\u8272\u4e3b\u9898")
-	ui.themeValue2.SetText("Fyne + Go")
-}
-
 func (ui *fyneUI) refreshSummaryMulti(snapshot AppState) {
-	selectedCount := len(ui.selectedTaskIDsList())
-	selected := "\u65e0"
-	if selectedCount > 0 {
-		selected = fmt.Sprintf("%d \u9879", selectedCount)
+	c := snapshot.Counts
+	for i, count := range [...]int{c.Queued, c.Running, c.Paused, c.Done, c.Error} {
+		ui.queueMetrics[i].SetText(strconv.Itoa(count))
 	}
-	status := ui.buildStatusText(snapshot, selected)
-	if status != ui.lastStatusSig {
-		ui.statusLabel.SetText(status)
-		ui.lastStatusSig = status
+	text := "未选择任务"
+	if n := len(ui.selectedTaskIDsList()); n > 0 {
+		text = fmt.Sprintf("已选 %d 项", n)
 	}
+	ui.selectionLabel.SetText(text)
 }
 
-func (ui *fyneUI) buildStatusText(snapshot AppState, selected string) string {
-	return fmt.Sprintf("\u5c31\u7eea | \u961f\u5217 %d | \u8fd0\u884c %d | \u5b8c\u6210 %d | \u5931\u8d25 %d | \u5df2\u9009 %s",
-		snapshot.Queue, snapshot.Counts.Running, snapshot.Counts.Done, snapshot.Counts.Error, selected)
-}
 func (ui *fyneUI) refreshTaskButtonsMulti() {
-	ui.pauseBtn.Disable()
-	ui.resumeBtn.Disable()
-	ui.retryBtn.Disable()
-	ui.cancelBtn.Disable()
-	ui.deleteBtn.Disable()
-	for _, id := range ui.selectedTaskIDsList() {
-		task := ui.taskByID(id)
-		if canTaskAction(task, "pause") {
-			ui.pauseBtn.Enable()
+	actions := [...]string{"pause", "resume", "retry", "cancel", "delete"}
+	var enabled [len(actions)]bool
+	for _, task := range ui.snapshot.Tasks {
+		if task == nil || !ui.selectedTaskIDs[task.ID] {
+			continue
 		}
-		if canTaskAction(task, "resume") {
-			ui.resumeBtn.Enable()
+		for i, action := range actions {
+			enabled[i] = enabled[i] || canTaskAction(task, action)
 		}
-		if canTaskAction(task, "retry") {
-			ui.retryBtn.Enable()
-		}
-		if canTaskAction(task, "cancel") {
-			ui.cancelBtn.Enable()
-		}
-		if canTaskAction(task, "delete") {
-			ui.deleteBtn.Enable()
-		}
+	}
+	for i, button := range [...]*widget.Button{ui.pauseBtn, ui.resumeBtn, ui.retryBtn, ui.cancelBtn, ui.deleteBtn} {
+		setWorkspaceButtonEnabled(button, enabled[i])
+	}
+	setWorkspaceButtonEnabled(ui.selectAllBtn, len(ui.rowTaskIDs) > 0)
+	setWorkspaceButtonEnabled(ui.clearSelectionBtn, enabled[4])
+	setWorkspaceButtonEnabled(ui.clearBtn, ui.snapshot.Counts.Done > 0)
+}
+
+func setWorkspaceButtonEnabled(button *widget.Button, enabled bool) {
+	if enabled {
+		button.Enable()
+	} else {
+		button.Disable()
 	}
 }
 
 func (ui *fyneUI) runSelectedActionMulti(action string) {
 	ids := ui.selectedTaskIDsList()
 	if len(ids) == 0 {
-		ui.setStatus("鏈€夋嫨浠诲姟")
+		ui.setStatus("请先选择任务")
 		return
 	}
 	ui.runTaskActionBatch(ids, action)
@@ -2199,7 +2187,7 @@ func (ui *fyneUI) runTaskActionBatch(ids []int, action string) {
 	if ui.manager == nil {
 		return
 	}
-	ui.setStatus(fmt.Sprintf("%s 鎵ц涓?..", actionName(action)))
+	ui.setStatus(fmt.Sprintf("正在执行：%s", actionName(action)))
 	go func(ids []int, action string) {
 		okCount := ui.manager.ApplyTaskActionBatch(ids, action)
 		ui.runOnMain(func() {
@@ -2220,7 +2208,6 @@ func (ui *fyneUI) refreshSummary(snapshot AppState) {
 func (ui *fyneUI) refreshTaskList(snapshot AppState) {
 	prevCount := len(ui.rowTaskIDs)
 	ui.rowTaskIDs = ui.rowTaskIDs[:0]
-	ui.rowTaskIDs = make([]int, 0, len(snapshot.Tasks))
 	for _, task := range snapshot.Tasks {
 		if task == nil {
 			continue
@@ -2229,10 +2216,19 @@ func (ui *fyneUI) refreshTaskList(snapshot AppState) {
 	}
 	ui.syncSelectionWithSnapshot()
 	if ui.taskList != nil && len(ui.rowTaskIDs) != prevCount {
+		ui.updateEmptyTasks()
 		ui.taskList.Refresh()
 		return
 	}
 	ui.refreshVisibleTaskCards()
+}
+
+func (ui *fyneUI) updateEmptyTasks() {
+	if len(ui.rowTaskIDs) == 0 {
+		ui.emptyTasks.Show()
+	} else {
+		ui.emptyTasks.Hide()
+	}
 }
 
 func (ui *fyneUI) applySelectionState() {
@@ -2292,21 +2288,10 @@ func (ui *fyneUI) visibleTaskRowRange() (int, int) {
 	return start, end
 }
 
-func (ui *fyneUI) refreshAdblock(snapshot AppState) {
-	ui.adSource.SetText(blankIfEmpty(snapshot.Adblock.Source))
-	ui.adURL.SetText(blankIfEmpty(snapshot.Adblock.URL))
-	ui.adDate.SetText(blankIfEmpty(snapshot.Adblock.UpdatedAt))
-	ui.adPattern.SetText(fmt.Sprintf("%d", snapshot.Adblock.PatternCount))
-	if snapshot.Adblock.Ready {
-		ui.adReady.SetText("\u5df2\u52a0\u8f7d")
-	} else {
-		ui.adReady.SetText("\u672a\u5c31\u7eea")
-	}
-}
 func (ui *fyneUI) addTaskFromInput() {
 	url := strings.TrimSpace(ui.urlEntry.Text)
 	if url == "" {
-		ui.setStatus("璇疯緭鍏ョ綉鍧€")
+		ui.setStatus("请粘贴漫画网址")
 		return
 	}
 	downloadRoot := strings.TrimSpace(ui.downloadRootDraft)
@@ -2508,7 +2493,7 @@ func (ui *fyneUI) applyConcurrencyFromInput() {
 	}
 	raw := strings.TrimSpace(ui.concurrencyEntry.Text)
 	if raw == "" {
-		ui.setStatus("璇疯緭鍏ュ苟鍙戞暟")
+		ui.setStatus("请输入并发数")
 		return
 	}
 	n, err := strconv.Atoi(raw)

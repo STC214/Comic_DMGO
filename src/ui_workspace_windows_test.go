@@ -35,11 +35,61 @@ func TestWorkspaceLayout(t *testing.T) {
 		if ui.urlEntry.Size().Width < 200 || ui.taskList.Size().Height < 150 {
 			t.Fatalf("window %v leaves too little room for the URL field %v or task list %v", size, ui.urlEntry.Size(), ui.taskList.Size())
 		}
+		for i, value := range ui.queueMetrics {
+			if value.Size().Width < 45 || value.Size().Height < 20 {
+				t.Errorf("window %v clips metric %d: %v", size, i, value.Size())
+			}
+		}
 	}
 	ui.statusLabel.SetText(strings.Repeat("下载进度 100% · ", 80))
 	if got := ui.root.MinSize(); got != min {
 		t.Fatalf("long status changed the workspace minimum from %v to %v", min, got)
 	}
+}
+
+func TestWorkspaceQueueLifecycle(t *testing.T) {
+	app := test.NewApp()
+	t.Cleanup(app.Quit)
+	ui := &fyneUI{pages: make(map[string]fyne.CanvasObject)}
+	ui.buildUI()
+	assertState := func(empty, pause, resume, retry, cancel, deleteTask, clearDone bool, selection string, metrics [5]string) {
+		t.Helper()
+		for i, text := range metrics {
+			if ui.queueMetrics[i].Text != text {
+				t.Errorf("metric %d = %q, want %q", i, ui.queueMetrics[i].Text, text)
+			}
+		}
+		if ui.emptyTasks.Visible() != empty || ui.selectionLabel.Text != selection {
+			t.Errorf("empty=%v selection=%q, want %v/%q", ui.emptyTasks.Visible(), ui.selectionLabel.Text, empty, selection)
+		}
+		for i, button := range []*widget.Button{ui.selectAllBtn, ui.clearSelectionBtn, ui.pauseBtn, ui.resumeBtn, ui.retryBtn, ui.cancelBtn, ui.deleteBtn, ui.clearBtn} {
+			want := []bool{!empty, deleteTask, pause, resume, retry, cancel, deleteTask, clearDone}[i]
+			if !button.Disabled() != want {
+				t.Errorf("%s enabled=%v, want %v", button.Text, !button.Disabled(), want)
+			}
+		}
+	}
+	zero := [5]string{"0", "0", "0", "0", "0"}
+	assertState(true, false, false, false, false, false, false, "未选择任务", zero)
+	update := func(state AppState) {
+		ui.snapshot = state
+		ui.refreshTaskList(state)
+		ui.refreshSummaryMulti(state)
+		ui.refreshTaskButtonsMulti()
+	}
+	update(AppState{Tasks: []*Task{{ID: 1, State: TaskQueued}}, Counts: Counts{Queued: 1}})
+	assertState(false, false, false, false, false, false, false, "未选择任务", [5]string{"1", "0", "0", "0", "0"})
+	test.Tap(ui.selectAllBtn)
+	assertState(false, true, false, false, true, true, false, "已选 1 项", [5]string{"1", "0", "0", "0", "0"})
+	update(AppState{Tasks: []*Task{{ID: 1, State: TaskPaused}, {ID: 2, State: TaskWaitingVerification}, {ID: 3, State: TaskDone}, {ID: 4, State: TaskError}}, Counts: Counts{Paused: 2, Done: 1, Error: 1}})
+	assertState(false, false, true, true, true, true, true, "已选 1 项", [5]string{"0", "0", "2", "1", "1"})
+	ui.selectSingleTask(2)
+	assertState(false, true, false, false, true, true, true, "已选 1 项", [5]string{"0", "0", "2", "1", "1"})
+	test.Tap(ui.clearSelectionBtn)
+	assertState(false, false, false, false, false, false, true, "未选择任务", [5]string{"0", "0", "2", "1", "1"})
+	ui.selectSingleTask(3)
+	update(AppState{})
+	assertState(true, false, false, false, false, false, false, "未选择任务", zero)
 }
 
 func TestWorkspaceInvalidURLPreservesDraftAndQueue(t *testing.T) {
@@ -55,6 +105,11 @@ func TestWorkspaceInvalidURLPreservesDraftAndQueue(t *testing.T) {
 	// This headless driver does not serialize deferred refreshes on a real
 	// UI thread. Keep this test on the synchronous submission path.
 	ui.refreshPending.Store(true)
+	ui.urlEntry.SetText("   ")
+	ui.urlEntry.OnSubmitted(ui.urlEntry.Text)
+	if got := ui.statusLabel.Text; got != "请粘贴漫画网址" || m.Snapshot().Queue != 0 {
+		t.Errorf("blank address: queued=%d status=%q", m.Snapshot().Queue, got)
+	}
 	for _, raw := range []string{"https:///missing-host", "https://example.invalid/not-supported"} {
 		ui.urlEntry.SetText(raw)
 		ui.addBtn.OnTapped()
@@ -67,6 +122,10 @@ func TestWorkspaceInvalidURLPreservesDraftAndQueue(t *testing.T) {
 	ui.addBtn.OnTapped()
 	if got := m.FindTaskByURL(valid); got == nil || got.URL != valid || ui.urlEntry.Text != "" {
 		t.Fatal("valid bare address was not queued normally")
+	}
+	ui.refreshSummaryMulti(m.Snapshot())
+	if !strings.Contains(ui.statusLabel.Text, "已添加") {
+		t.Errorf("queue refresh replaced the submission feedback: %q", ui.statusLabel.Text)
 	}
 }
 
@@ -106,7 +165,7 @@ func TestWorkspacePreview(t *testing.T) {
 			{ID: 1, Title: "示例任务：正在下载", State: TaskRunning, Percent: .66, SpeedText: "2.4 MB/s"},
 			{ID: 2, Title: "示例任务：等待下载", State: TaskQueued},
 			{ID: 3, Title: "示例任务：已完成", State: TaskDone, Percent: 1},
-		}},
+		}, Counts: Counts{Queued: 1, Running: 1, Done: 1}},
 	}
 	ui.buildUI()
 	ui.statusLabel.SetText(strings.Repeat("示例状态：下载任务正在运行 · ", 6))
@@ -119,7 +178,15 @@ func TestWorkspacePreview(t *testing.T) {
 	}{
 		{"workspace-compact.png", fyne.NewSize(600, 620)},
 		{"workspace-wide.png", fyne.NewSize(1000, 740)},
+		{"workspace-empty.png", fyne.NewSize(520, 520)},
 	} {
+		if sample.name == "workspace-empty.png" {
+			ui.snapshot = AppState{}
+			ui.refreshTaskList(ui.snapshot)
+			ui.refreshSummaryMulti(ui.snapshot)
+			ui.refreshTaskButtonsMulti()
+			ui.setStatus("就绪")
+		}
 		window.Resize(sample.size)
 		img := window.Canvas().Capture()
 		if img.Bounds().Dx() != int(sample.size.Width) || img.Bounds().Dy() != int(sample.size.Height) {
@@ -151,6 +218,11 @@ func TestWorkspaceThemeContrast(t *testing.T) {
 		if ratio := (math.Max(a, b) + .05) / (math.Min(a, b) + .05); ratio < 4.5 {
 			t.Errorf("contrast for %v is %.2f, want at least 4.5", pair, ratio)
 		}
+	}
+	foreground := workspaceLuminance(palette.Color(theme.ColorNameDisabled, theme.VariantDark))
+	background := workspaceLuminance(palette.Color(theme.ColorNameDisabledButton, theme.VariantDark))
+	if ratio := (foreground + .05) / (background + .05); ratio < 3 {
+		t.Errorf("disabled action labels too faint: contrast %.2f", ratio)
 	}
 }
 

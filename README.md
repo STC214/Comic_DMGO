@@ -7,7 +7,13 @@ Windows 漫画下载器。目前 `myreadingmanga` 下载链路由 Go 实现，�
 
 两条线路共用相同 UI、任务状态、验证会话、图片校验、断点续传、实时速度和资源回收逻辑。
 
-当前发布版本：[`20261206101610`](https://github.com/STC214/Comic_DMGO/releases/tag/20261206101610)。[版本说明与已知问题](docs/发布说明-20261206101610.md)。
+[最新发布与版本说明](https://github.com/STC214/Comic_DMGO/releases/latest) · [20261206101610 历史版本说明](docs/发布说明-20261206101610.md)
+
+## 下载工作台
+
+- 在网址框粘贴 MyReading 链接，点击「添加任务」或按 Enter。列表为空时可按提示新建任务或导入历史。
+- 概览分别显示等待、下载中、暂停／验证、完成和失败；选中数量在任务列表标题旁显示。
+- 窗口底部独立显示最近一次操作反馈，后台进度刷新不会覆盖提交结果或错误提示。
 
 ## 当前下载流程
 
@@ -103,7 +109,7 @@ yyyyMMddHHmmss
 - 字体、配置及可写运行目录
 - SHA256 文件清单
 
-当前包：[`Comic_PC_Portable_20261206101610.zip`](https://github.com/STC214/Comic_DMGO/releases/download/20261206101610/Comic_PC_Portable_20261206101610.zip)。同页提供 `SHA256SUMS.txt`。独立 EXE 只用于已有完整运行时的便携目录，不替代完整 ZIP。
+在[最新发布页](https://github.com/STC214/Comic_DMGO/releases/latest)下载 `Comic_PC_Portable_<版本>.zip`，同页提供 `SHA256SUMS.txt`。独立 EXE 只用于已有完整运行时的便携目录，不替代完整 ZIP。
 
 解压后直接运行 `Comic_PC.exe`，不要求目标机器预装 Go、Node.js、Python、Playwright 或浏览器。
 
