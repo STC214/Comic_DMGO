@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"image/color"
+	"io"
 	"log"
 	"math"
 	"os"
@@ -220,7 +221,6 @@ type fyneUI struct {
 	statusLabel       *widget.Label
 	urlEntry          *widget.Entry
 	downloadRootDraft string
-	concurrencyEntry  *widget.Entry
 	taskList          *widget.List
 
 	queueMetrics   [5]*widget.Label
@@ -451,14 +451,6 @@ func (ui *fyneUI) buildUI() {
 		ui.requestPersist()
 	}
 
-	ui.concurrencyEntry = widget.NewEntry()
-	ui.concurrencyEntry.SetPlaceHolder("\u5e76\u53d1\u6570 1-16")
-	ui.concurrencyEntry.OnSubmitted = func(_ string) {
-		ui.applyConcurrencyFromInput()
-	}
-	ui.concurrencyEntry.OnChanged = func(string) {
-		ui.requestPersist()
-	}
 	ui.addBtn = widget.NewButtonWithIcon("\u6dfb\u52a0\u4efb\u52a1", theme.ContentAddIcon(), func() {
 		ui.addTaskFromInput()
 	})
@@ -1176,22 +1168,62 @@ func (ui *fyneUI) showTaskDetails(task *Task) {
 	dlg := dialog.NewCustom(fmt.Sprintf("\u4efb\u52a1 #%d \u8be6\u60c5", task.ID), "\u5173\u95ed", scroll, ui.window)
 	_, area := ui.window.Canvas().InteractiveArea()
 	dlg.Resize(fyne.NewSize(820, 620).Min(area))
+	dismissed := false // Accessed only on the UI thread.
+	dlg.SetOnClosed(func() { dismissed = true })
 	dlg.Show()
-	metaPath := filepath.Join(strings.TrimSpace(task.OutputDir), "meta.json")
+	outputDir := task.OutputDir
+	initial := summary.String()
 	go func() {
-		raw, err := os.ReadFile(metaPath)
-		if err != nil || len(raw) == 0 {
-			ui.runOnMain(func() { entry.SetText(summary.String() + "\nmeta.json\uff1a\u4e0d\u53ef\u7528\n") })
-			return
+		text, err := readTaskDetailsMetadata(outputDir)
+		result := initial + "\nmeta.json:\n" + text
+		if err != nil || text == "" {
+			result = initial + "\nmeta.json：不可用或超出显示上限\n"
 		}
-		data := append([]byte(nil), raw...)
-		var pretty bytes.Buffer
-		if json.Indent(&pretty, data, "", "  ") == nil {
-			data = pretty.Bytes()
-		}
-		ui.runOnMain(func() { entry.SetText(summary.String() + "\nmeta.json:\n" + string(data)) })
+		ui.runOnMain(func() {
+			if !dismissed && !ui.closing.Load() {
+				entry.SetText(result)
+			}
+		})
 	}()
 }
+
+const maxTaskDetailsMetaBytes = 256 << 10
+
+func readTaskDetailsMetadata(outputDir string) (string, error) {
+	outputDir = strings.TrimSpace(outputDir)
+	if outputDir == "" {
+		return "", os.ErrNotExist
+	}
+	f, err := os.Open(filepath.Join(outputDir, "meta.json"))
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return "", err
+	}
+	if !info.Mode().IsRegular() || info.Size() > maxTaskDetailsMetaBytes {
+		return "", fmt.Errorf("unsupported metadata file")
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxTaskDetailsMetaBytes+1))
+	if err != nil {
+		return "", err
+	}
+	if len(data) > maxTaskDetailsMetaBytes {
+		return "", fmt.Errorf("metadata exceeds display limit")
+	}
+	// Indentation can expand deeply nested data quadratically. Only format
+	// small inputs and keep the same display limit for the formatted text.
+	if len(data) <= 4<<10 {
+		var pretty bytes.Buffer
+		if json.Indent(&pretty, data, "", "  ") == nil && pretty.Len() <= maxTaskDetailsMetaBytes {
+			data = pretty.Bytes()
+		}
+	}
+	return string(data), nil
+}
+
 func cleanVisibleText(value string) string {
 	var b strings.Builder
 	for _, r := range value {
@@ -1792,9 +1824,6 @@ func (ui *fyneUI) applyPersistedUIState() {
 		ui.urlEntry.SetText(draft)
 	}
 	ui.downloadRootDraft = strings.TrimSpace(state.UI.DownloadRootDraft)
-	if state.Concurrency > 0 {
-		ui.concurrencyEntry.SetText(fmt.Sprintf("%d", state.Concurrency))
-	}
 	if preferred := currentChromiumPath(); preferred != "" {
 		ui.rememberChromiumPath(preferred)
 	} else if path := strings.TrimSpace(state.UI.ChromiumPath); path != "" {
@@ -2435,24 +2464,35 @@ func (ui *fyneUI) showDownloadRootDialog() {
 	form.Show()
 }
 func (ui *fyneUI) showConcurrencyDialog() {
-	if ui == nil || ui.window == nil {
+	if ui == nil || ui.window == nil || ui.manager == nil {
 		return
 	}
 	entry := widget.NewEntry()
 	entry.SetPlaceHolder("1-16")
-	entry.SetText(strings.TrimSpace(ui.concurrencyEntry.Text))
+	entry.SetText(strconv.Itoa(ui.manager.Concurrency()))
+	parse := func(text string) (int, error) {
+		value, err := strconv.Atoi(strings.TrimSpace(text))
+		if err != nil || value < 1 || value > 16 {
+			return 0, fmt.Errorf("请输入 1 到 16 的整数")
+		}
+		return value, nil
+	}
+	entry.Validator = func(text string) error {
+		_, err := parse(text)
+		return err
+	}
 	form := dialog.NewForm("\u5e76\u53d1\u6570", "\u5e94\u7528", "\u53d6\u6d88", []*widget.FormItem{widget.NewFormItem("\u5de5\u4f5c\u7ebf\u7a0b", entry)}, func(ok bool) {
 		if !ok {
 			return
 		}
-		raw := strings.TrimSpace(entry.Text)
-		value, err := strconv.Atoi(raw)
-		if err != nil || value < 1 || value > 16 {
-			ui.setStatus("\u5e76\u53d1\u6570\u5fc5\u987b\u5728 1 \u5230 16 \u4e4b\u95f4")
+		value, err := parse(entry.Text)
+		if err != nil {
 			return
 		}
-		ui.concurrencyEntry.SetText(fmt.Sprintf("%d", value))
-		ui.applyConcurrencyFromInput()
+		value = ui.manager.SetConcurrency(value)
+		ui.setStatus(fmt.Sprintf("并发数已设为 %d", value))
+		ui.requestPersist()
+		ui.requestRefresh()
 	}, ui.window)
 	form.Resize(fyne.NewSize(420, 180))
 	form.Show()
@@ -2487,27 +2527,6 @@ func (ui *fyneUI) updateAdblockRulesFromMenu() {
 		})
 	}()
 }
-func (ui *fyneUI) applyConcurrencyFromInput() {
-	if ui == nil || ui.manager == nil {
-		return
-	}
-	raw := strings.TrimSpace(ui.concurrencyEntry.Text)
-	if raw == "" {
-		ui.setStatus("请输入并发数")
-		return
-	}
-	n, err := strconv.Atoi(raw)
-	if err != nil {
-		ui.setStatus("骞跺彂鏁板繀椤绘槸鏁板瓧")
-		return
-	}
-	value := ui.manager.SetConcurrency(n)
-	ui.concurrencyEntry.SetText(fmt.Sprintf("%d", value))
-	ui.setStatus(fmt.Sprintf("骞跺彂鏁板凡璁句负 %d", value))
-	ui.requestPersist()
-	ui.requestRefresh()
-}
-
 func (ui *fyneUI) chromiumPathValue() string {
 	if ui == nil {
 		return ""

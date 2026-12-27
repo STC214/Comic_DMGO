@@ -25,6 +25,12 @@ const (
 	captionButtonsWidth = 3 * captionButtonWidth
 	captionSubclassID   = 1
 	captionFramePad     = 92 // SM_CXPADDEDBORDER
+	// Windows can request themed nonclient painting without sending WM_NCPAINT.
+	wmNCUAHDrawCaption = 0x00ae
+	wmNCUAHDrawFrame   = 0x00af
+	// Windows derives WS_EX_WINDOWEDGE from WS_THICKFRAME. Keep its sizing
+	// behavior; the nonclient layout and painting are handled separately.
+	captionNativeEdges = win.WS_EX_DLGMODALFRAME | win.WS_EX_CLIENTEDGE | win.WS_EX_STATICEDGE
 )
 
 var (
@@ -38,6 +44,7 @@ var (
 	defCaptionSubclass     = captionControls.NewProc("DefSubclassProc")
 	dpiForCaptionWindow    = captionUser.NewProc("GetDpiForWindow")
 	captionMetricsForDPI   = captionUser.NewProc("GetSystemMetricsForDpi")
+	captionMonitorFromRect = captionUser.NewProc("MonitorFromRect")
 	copyCaptionMemory      = captionKernel.NewProc("RtlMoveMemory")
 	windowCaptionCallback  uintptr
 	// Only accessed by the Fyne/GLFW thread that owns the native window.
@@ -165,11 +172,15 @@ func fitStartupWindow(hwnd win.HWND, saved persistedWindowPlacement) {
 }
 
 func captionMonitorWorkArea(hwnd win.HWND) (win.RECT, bool) {
-	monitor := win.MonitorFromWindow(hwnd, 2) // MONITOR_DEFAULTTONEAREST
+	info, ok := captionMonitorInfo(win.MonitorFromWindow(hwnd, 2)) // MONITOR_DEFAULTTONEAREST
+	return info.RcWork, ok
+}
+
+func captionMonitorInfo(monitor win.HMONITOR) (win.MONITORINFO, bool) {
 	info := win.MONITORINFO{CbSize: uint32(unsafe.Sizeof(win.MONITORINFO{}))}
 	ok := monitor != 0 && win.GetMonitorInfo(monitor, &info) &&
 		info.RcWork.Right > info.RcWork.Left && info.RcWork.Bottom > info.RcWork.Top
-	return info.RcWork, ok
+	return info, ok
 }
 
 func fitStartupRect(outer, work win.RECT, saved persistedWindowPlacement) win.RECT {
@@ -220,16 +231,47 @@ func attachWindowCaption(hwnd win.HWND, ui *fyneUI) bool {
 	if ok == 0 {
 		return false
 	}
+	originalStyle := win.GetWindowLong(hwnd, win.GWL_STYLE)
+	originalExStyle := win.GetWindowLong(hwnd, win.GWL_EXSTYLE)
 	const noNativePainting = 1 // DWMNCRP_DISABLED
-	if setCaptionRendering(hwnd, noNativePainting) && forceCaptionLayout(hwnd) {
+	if setCaptionRendering(hwnd, noNativePainting) &&
+		setCaptionFrameStyle(hwnd, win.GWL_STYLE, originalStyle) &&
+		setCaptionFrameStyle(hwnd, win.GWL_EXSTYLE, originalExStyle) && forceCaptionLayout(hwnd) {
 		attached = true
 		state.refreshMaxIcon(hwnd)
 		return true
 	}
 	removeCaptionSubclass.Call(uintptr(hwnd), windowCaptionCallback, captionSubclassID)
+	win.SetWindowLong(hwnd, win.GWL_STYLE, originalStyle)
+	win.SetWindowLong(hwnd, win.GWL_EXSTYLE, originalExStyle)
 	setCaptionRendering(hwnd, 0) // DWMNCRP_USEWINDOWSTYLE
 	forceCaptionLayout(hwnd)
 	return false
+}
+
+func captionFrameStyle(index int32, style uint32) uint32 {
+	switch index {
+	case win.GWL_STYLE:
+		// Keep sizing and system-command flags, but give Windows no title bar
+		// to draw even when it bypasses WM_NCPAINT during activation.
+		return style &^ win.WS_CAPTION
+	case win.GWL_EXSTYLE:
+		return style &^ captionNativeEdges
+	}
+	return style
+}
+
+func setCaptionFrameStyle(hwnd win.HWND, index, original int32) bool {
+	style := int32(captionFrameStyle(index, uint32(original)))
+	if style != original {
+		win.SetWindowLong(hwnd, index, style)
+	}
+	actual := win.GetWindowLong(hwnd, index)
+	if actual != style {
+		log.Printf("custom caption style rejected: index=%d want=%#x got=%#x", index, uint32(style), uint32(actual))
+		return false
+	}
+	return true
 }
 
 func setCaptionRendering(hwnd win.HWND, policy int32) bool {
@@ -268,6 +310,32 @@ func windowCaptionProc(hwnd uintptr, msg uint32, wp, lp, id, _ uintptr) uintptr 
 	}
 
 	switch msg {
+	case win.WM_STYLECHANGING:
+		result := defaultCaptionProc(hwnd, msg, wp, lp)
+		if lp != 0 {
+			// STYLESTRUCT is two 32-bit DWORDs, including on 64-bit Windows.
+			var styles [2]uint32
+			copyCaptionMemory.Call(uintptr(unsafe.Pointer(&styles)), lp, unsafe.Sizeof(styles))
+			if style := captionFrameStyle(int32(wp), styles[1]); style != styles[1] {
+				styles[1] = style
+				copyCaptionMemory.Call(lp, uintptr(unsafe.Pointer(&styles)), unsafe.Sizeof(styles))
+			}
+		}
+		return result
+	case win.WM_GETMINMAXINFO:
+		result := defaultCaptionProc(hwnd, msg, wp, lp)
+		if lp != 0 {
+			if info, ok := captionMonitorInfo(win.MonitorFromWindow(window, 2)); ok {
+				// With no native caption, Windows may choose the whole monitor
+				// for maximize. Leave GLFW's track-size limits intact.
+				var bounds win.MINMAXINFO
+				copyCaptionMemory.Call(uintptr(unsafe.Pointer(&bounds)), lp, unsafe.Sizeof(bounds))
+				bounds.PtMaxPosition = win.POINT{X: info.RcWork.Left - info.RcMonitor.Left, Y: info.RcWork.Top - info.RcMonitor.Top}
+				bounds.PtMaxSize = win.POINT{X: info.RcWork.Right - info.RcWork.Left, Y: info.RcWork.Bottom - info.RcWork.Top}
+				copyCaptionMemory.Call(lp, uintptr(unsafe.Pointer(&bounds)), unsafe.Sizeof(bounds))
+			}
+		}
+		return result
 	case win.WM_ENTERSIZEMOVE:
 		if state := windowCaptions[window]; state != nil {
 			state.startupUntil = time.Time{}
@@ -314,13 +382,23 @@ func windowCaptionProc(hwnd uintptr, msg uint32, wp, lp, id, _ uintptr) uintptr 
 		// Keep GLFW's double-buffered surface intact during movement. A GDI
 		// fill here clears the frame before OpenGL can present the next one.
 		return 1
-	case win.WM_NCPAINT:
-		// DWM is disabled for the custom caption; don't let the classic
-		// Windows frame paint another title or set of buttons.
+	case win.WM_NCPAINT, wmNCUAHDrawCaption, wmNCUAHDrawFrame:
+		// The client owns the caption. Suppress both the standard and the
+		// themed paths that can otherwise draw the Windows frame over it.
 		return 0
 	case win.WM_NCACTIVATE:
 		// Preserve native activation without asking it to repaint the frame.
 		return defaultCaptionProc(hwnd, msg, wp, ^uintptr(0))
+	case win.WM_ACTIVATE:
+		result := defaultCaptionProc(hwnd, msg, wp, lp)
+		// Repaint the custom caption after the focus change even if the mouse
+		// never enters the window. Keep native activation and layout unchanged.
+		if state := windowCaptions[window]; state != nil && state.canvas != nil && !win.IsIconic(window) {
+			if caption := state.ui.caption; caption != nil && caption.Visible() {
+				state.canvas.Refresh(caption)
+			}
+		}
+		return result
 	case win.WM_NCCALCSIZE:
 		if lp != 0 {
 			return calculateWindowCaption(hwnd, msg, wp, lp)
@@ -338,8 +416,8 @@ func windowCaptionProc(hwnd uintptr, msg uint32, wp, lp, id, _ uintptr) uintptr 
 }
 
 // The first RECT is the proposed outer rectangle in both forms of NCCALCSIZE.
-// Restored windows have no unpainted native strips. Maximized windows retain
-// the invisible resize insets so the client doesn't extend over the taskbar.
+// Restored windows use the whole client. Maximized windows never draw beyond
+// the destination monitor's work area, even during a native size transition.
 func calculateWindowCaption(hwnd uintptr, msg uint32, wp, lp uintptr) uintptr {
 	window := win.HWND(hwnd)
 	if win.IsIconic(window) {
@@ -350,14 +428,25 @@ func calculateWindowCaption(hwnd uintptr, msg uint32, wp, lp uintptr) uintptr {
 		// strip along either side or the bottom.
 		return 0
 	}
-	var top int32
-	topAddress := lp + unsafe.Offsetof(win.RECT{}.Top)
-	copyCaptionMemory.Call(uintptr(unsafe.Pointer(&top)), topAddress, unsafe.Sizeof(top))
-	defaultCaptionProc(hwnd, msg, wp, lp)
-	// Retain the maximized resize insets so the client stays in the work area.
-	top += captionTopFrame(window)
-	copyCaptionMemory.Call(topAddress, uintptr(unsafe.Pointer(&top)), unsafe.Sizeof(top))
-	return 0
+	var outer win.RECT
+	copyCaptionMemory.Call(uintptr(unsafe.Pointer(&outer)), lp, unsafe.Sizeof(outer))
+	monitor, _, _ := captionMonitorFromRect.Call(uintptr(unsafe.Pointer(&outer)), 2)
+	if info, ok := captionMonitorInfo(win.HMONITOR(monitor)); ok {
+		client := outer
+		if client.Left < info.RcWork.Left {
+			client.Left = info.RcWork.Left
+		}
+		if client.Top < info.RcWork.Top {
+			client.Top = info.RcWork.Top
+		}
+		client.Right = min(client.Right, info.RcWork.Right)
+		client.Bottom = min(client.Bottom, info.RcWork.Bottom)
+		if validWindowRect(client) {
+			copyCaptionMemory.Call(lp, uintptr(unsafe.Pointer(&client)), unsafe.Sizeof(client))
+			return 0
+		}
+	}
+	return defaultCaptionProc(hwnd, msg, wp, lp)
 }
 
 func hitTestWindowCaption(hwnd win.HWND, original, lp uintptr) uintptr {

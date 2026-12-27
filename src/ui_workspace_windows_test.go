@@ -129,6 +129,89 @@ func TestWorkspaceInvalidURLPreservesDraftAndQueue(t *testing.T) {
 	}
 }
 
+func TestWorkspaceConcurrencyDialogPreservesInvalidDraft(t *testing.T) {
+	app := test.NewApp()
+	t.Cleanup(app.Quit)
+	manager := NewManager()
+	manager.SetConcurrency(3)
+	ui := &fyneUI{app: app, manager: manager, pages: make(map[string]fyne.CanvasObject)}
+	ui.buildUI()
+	ui.refreshPending.Store(true)
+	ui.window = test.NewWindow(ui.root)
+	defer ui.window.Close()
+	ui.window.Resize(fyne.NewSize(600, 620))
+	ui.showConcurrencyDialog()
+	var entry *widget.Entry
+	var apply *widget.Button
+	var visit func(fyne.CanvasObject)
+	visit = func(obj fyne.CanvasObject) {
+		switch value := obj.(type) {
+		case *widget.PopUp:
+			visit(value.Content)
+		case *fyne.Container:
+			for _, child := range value.Objects {
+				visit(child)
+			}
+		case *widget.Form:
+			for _, item := range value.Items {
+				visit(item.Widget)
+			}
+		case *widget.Entry:
+			entry = value
+		case *widget.Button:
+			if value.Text == "应用" {
+				apply = value
+			}
+		}
+	}
+	visit(ui.window.Canvas().Overlays().Top())
+	if entry == nil || apply == nil {
+		t.Fatal("could not find the concurrency form entry and button")
+	}
+	if entry.Text != "3" {
+		t.Errorf("form opened with %q instead of the current setting 3", entry.Text)
+	}
+	for _, value := range []string{"", "0", "17", "abc"} {
+		entry.SetText(value)
+		if !apply.Disabled() || manager.Concurrency() != 3 {
+			t.Errorf("invalid value %q: Apply enabled=%t, concurrency=%d", value, !apply.Disabled(), manager.Concurrency())
+		}
+	}
+	entry.SetText(" 16 ")
+	if apply.Disabled() {
+		t.Fatal("valid boundary value 16 should enable Apply")
+	}
+	test.Tap(apply)
+	if ui.window.Canvas().Overlays().Top() != nil || manager.Concurrency() != 16 || ui.statusLabel.Text != "并发数已设为 16" {
+		t.Errorf("valid submit did not complete visibly: concurrency=%d status=%q", manager.Concurrency(), ui.statusLabel.Text)
+	}
+}
+
+func TestWorkspaceTaskDetailsReadOnlyOwnedMetadata(t *testing.T) {
+	root := t.TempDir()
+	t.Chdir(root)
+	if err := os.WriteFile("meta.json", []byte(`{"title":"unrelated"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := readTaskDetailsMetadata("   "); err == nil || got != "" {
+		t.Errorf("missing task output directory read workspace metadata: %q, err=%v", got, err)
+	}
+	output := t.TempDir()
+	path := filepath.Join(output, "meta.json")
+	if err := os.WriteFile(path, []byte(`{"title":"task fixture"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := readTaskDetailsMetadata(output); err != nil || !strings.Contains(got, "\n  \"title\": \"task fixture\"") {
+		t.Errorf("task metadata was not displayed with readable formatting: %q, err=%v", got, err)
+	}
+	if err := os.WriteFile(path, []byte(strings.Repeat("x", maxTaskDetailsMetaBytes+1)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := readTaskDetailsMetadata(output); err == nil || got != "" {
+		t.Errorf("oversized metadata accepted: %d bytes, err=%v", len(got), err)
+	}
+}
+
 func TestWorkspaceCoverColumn(t *testing.T) {
 	app := test.NewApp()
 	t.Cleanup(app.Quit)
