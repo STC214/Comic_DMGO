@@ -12,6 +12,7 @@ import (
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/test"
+	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
 	"github.com/lxn/win"
 )
@@ -69,9 +70,16 @@ func TestTaskMenuNative(t *testing.T) {
 	if !win.GetWindowRect(hwnd, &before) {
 		t.Fatal("cannot get initial window bounds")
 	}
-	// This is inside the first synthetic task card, expressed in physical pixels.
+	// Derive a click inside the first synthetic card from the current layout.
+	// The native test still checks the actual HWND's menu and task effects.
 	scale = captionSmokeActualScale(t, root)
-	pos := captionMessagePoint(px(120), px(238))
+	var client win.RECT
+	if !win.GetClientRect(hwnd, &client) {
+		t.Fatal("cannot read task window client bounds")
+	}
+	logical := fyne.NewSize(float32(float64(client.Right)/scale), float32(float64(client.Bottom)/scale))
+	point := firstTaskMenuTestPoint(t, logical)
+	pos := captionMessagePoint(px(float64(point.X)), px(float64(point.Y)))
 	open := func() {
 		win.PostMessage(hwnd, win.WM_MOUSEMOVE, 0, pos)
 		win.PostMessage(hwnd, win.WM_RBUTTONDOWN, win.MK_RBUTTON, pos)
@@ -109,6 +117,29 @@ func TestTaskMenuNative(t *testing.T) {
 	})
 	t.Logf("12 right-clicks preserved %+v; menu Delete applied to tasks #1 and #2", before)
 	closeCaptionSmoke(t, hwnd, app)
+}
+
+func firstTaskMenuTestPoint(t *testing.T, size fyne.Size) fyne.Position {
+	t.Helper()
+	app := test.NewApp()
+	defer app.Quit()
+	app.Settings().SetTheme(&fyneComicTheme{base: theme.DarkTheme()})
+	ui := &fyneUI{pages: make(map[string]fyne.CanvasObject), rowTaskIDs: []int{1}}
+	ui.buildUI()
+	ui.caption.Show()
+	w := test.NewWindow(ui.root)
+	defer w.Close()
+	w.Resize(size)
+	listSize := ui.taskList.Size()
+	if listSize.Width < 60 || listSize.Height < 48 {
+		t.Fatalf("no room for first task card: canvas %v, list %v", size, listSize)
+	}
+	point := app.Driver().AbsolutePositionForObject(ui.taskList).Add(fyne.NewPos(48, 36))
+	if point.X >= size.Width || point.Y >= size.Height {
+		t.Fatalf("task hit point %v is outside the native canvas %v", point, size)
+	}
+	t.Logf("task list hit point at %v (canvas %v)", point, size)
+	return point
 }
 
 func assertTaskMenuAction(t *testing.T, ui *fyneUI, want map[int]TaskState) {
