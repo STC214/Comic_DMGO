@@ -19,8 +19,23 @@ import (
 )
 
 var chromiumPathState struct {
-	mu   sync.RWMutex
-	path string
+	mu       sync.RWMutex
+	path     string
+	settings browserSettings
+}
+
+type browserSettings struct{ Path, Engine string }
+
+func selectedBrowserSettings() browserSettings {
+	chromiumPathState.mu.RLock()
+	defer chromiumPathState.mu.RUnlock()
+	return chromiumPathState.settings
+}
+
+func setBrowserSettings(settings browserSettings) {
+	chromiumPathState.mu.Lock()
+	defer chromiumPathState.mu.Unlock()
+	chromiumPathState.settings = settings
 }
 
 func setChromiumPath(path string) {
@@ -30,6 +45,17 @@ func setChromiumPath(path string) {
 }
 
 func configuredChromiumPath() string {
+	return chromiumPathForSettings(selectedBrowserSettings())
+}
+
+func chromiumPathForSettings(settings browserSettings) string {
+	if override := resolveChromiumExecutablePath(settings.Path); override != "" {
+		return override
+	}
+	return automaticChromiumPath()
+}
+
+func automaticChromiumPath() string {
 	// A portable bundle must remain self-contained even when this development
 	// machine also has the legacy source checkout available.
 	if bundled := bundledChromiumPath(); bundled != "" {

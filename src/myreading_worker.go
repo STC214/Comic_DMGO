@@ -277,6 +277,10 @@ func readMyreadingConfigFile(path string) ([]byte, error) {
 }
 
 func loadMyreadingConfig() myreadingConfig {
+	return loadMyreadingConfigForBrowser(selectedBrowserSettings())
+}
+
+func loadMyreadingConfigForBrowser(settings browserSettings) myreadingConfig {
 	cfg := myreadingConfig{Engine: "rod", MaxPages: 100, Retries: 3, RequestDelay: 250, PageTimeout: 90}
 	path := resourcePath("config.json")
 	if data, err := readMyreadingConfigFile(path); err == nil {
@@ -295,6 +299,9 @@ func loadMyreadingConfig() myreadingConfig {
 		}
 	} else if !os.IsNotExist(err) {
 		log.Printf("could not read MyReading config %q: %v; using defaults", path, err)
+	}
+	if v := settings.Engine; v == "rod" || v == "playwright" {
+		cfg.Engine = v
 	}
 	if v := strings.TrimSpace(os.Getenv("MYREADING_ENGINE")); v != "" {
 		cfg.Engine = v
@@ -331,7 +338,9 @@ func (m *Manager) runGoMyreadingTask(id int, task Task, adapter siteAdapter) {
 		m.setState(id, TaskError, 0, urlErr.Error())
 		return
 	}
-	cfg := loadMyreadingConfig()
+	// A settings update must not mix the old engine with a newly selected path.
+	settings := selectedBrowserSettings()
+	cfg := loadMyreadingConfigForBrowser(settings)
 	pageTimeout := time.Duration(cfg.PageTimeout) * time.Second
 	ctx, cancel := context.WithTimeout(context.Background(), pageTimeout*time.Duration(cfg.MaxPages))
 	snapshot := func(browser myreadingBrowser, target string) (myreadingSnapshot, error) {
@@ -356,7 +365,7 @@ func (m *Manager) runGoMyreadingTask(id int, task Task, adapter siteAdapter) {
 			m.setState(id, TaskError, 0, "download timed out; retry the task")
 		}
 	}()
-	browserPath := currentChromiumPath()
+	browserPath := chromiumPathForSettings(settings)
 	if strings.TrimSpace(browserPath) == "" {
 		m.setState(id, TaskError, .03, "chromium executable not configured")
 		return

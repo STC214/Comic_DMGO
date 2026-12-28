@@ -1260,8 +1260,6 @@ func setupLogging() {
 func main() {
 	bootstrapTrace("main start")
 	setupLogging()
-	logStartupDiagnostics()
-	bootstrapTrace("after diagnostics")
 	rand.Seed(time.Now().UnixNano())
 
 	stateLock, err := lockAppStateDirectory(runtimeRootDir())
@@ -1278,7 +1276,10 @@ func main() {
 	}
 	if persistedState != nil {
 		setChromiumPath(strings.TrimSpace(persistedState.UI.ChromiumPath))
+		setBrowserSettings(browserSettings{Path: persistedState.UI.BrowserPath, Engine: persistedState.UI.BrowserEngine})
 	}
+	logStartupDiagnostics()
+	bootstrapTrace("after diagnostics")
 	manager := NewManager()
 	defer manager.Quit()
 	manager.RestoreFromPersistedState(persistedState)

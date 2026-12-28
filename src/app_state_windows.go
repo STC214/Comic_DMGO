@@ -52,6 +52,8 @@ type persistedUIState struct {
 	URLDraft          string                   `json:"urlDraft"`
 	DownloadRootDraft string                   `json:"downloadRootDraft"`
 	ChromiumPath      string                   `json:"chromiumPath"`
+	BrowserPath       string                   `json:"browserPath,omitempty"`
+	BrowserEngine     string                   `json:"browserEngine,omitempty"`
 	SelectedTaskIDs   []int                    `json:"selectedTaskIds,omitempty"`
 	AutoRetryTaskIDs  []int                    `json:"autoRetryTaskIds,omitempty"`
 	Window            persistedWindowPlacement `json:"window"`

@@ -3,6 +3,7 @@
 package main
 
 import (
+	"encoding/json"
 	"image/color"
 	"image/png"
 	"math"
@@ -45,6 +46,127 @@ func TestWorkspaceLayout(t *testing.T) {
 	if got := ui.root.MinSize(); got != min {
 		t.Fatalf("long status changed the workspace minimum from %v to %v", min, got)
 	}
+}
+
+func TestWorkspaceBrowserButtonSharesToolbarRow(t *testing.T) {
+	app := test.NewApp()
+	t.Cleanup(app.Quit)
+	app.Settings().SetTheme(&fyneComicTheme{base: theme.DefaultTheme()})
+	ui := &fyneUI{app: app}
+	bar := ui.makeTopBar()
+	ui.window = test.NewWindow(bar)
+	defer ui.window.Close()
+	ui.window.Resize(fyne.NewSize(520, 520))
+	var buttons []*widget.Button
+	var visit func(fyne.CanvasObject)
+	visit = func(obj fyne.CanvasObject) {
+		switch v := obj.(type) {
+		case *fyne.Container:
+			for _, child := range v.Objects {
+				visit(child)
+			}
+		case *widget.Button:
+			buttons = append(buttons, v)
+		}
+	}
+	visit(bar)
+	if len(buttons) != 5 || buttons[4].Text != "浏览器" || bar.MinSize().Width > 520 {
+		t.Fatalf("browser toolbar mismatch: count=%d, minimum=%v", len(buttons), bar.MinSize())
+	}
+	for _, button := range buttons[1:] {
+		if button.Position().Y != buttons[0].Position().Y || button.Importance != buttons[0].Importance {
+			t.Errorf("toolbar button %q is not on the same row/style", button.Text)
+		}
+	}
+	test.Tap(buttons[4])
+	if ui.window.Canvas().Overlays().Top() == nil {
+		t.Fatal("browser settings did not open")
+	}
+}
+
+func TestBrowserSettingsOverrideAndReset(t *testing.T) {
+	previous := selectedBrowserSettings()
+	t.Cleanup(func() { setBrowserSettings(previous) })
+	t.Setenv("MYREADING_ENGINE", "")
+	setBrowserSettings(browserSettings{})
+	automaticPath, automaticEngine := currentChromiumPath(), loadMyreadingConfig().Engine
+	custom := filepath.Join(t.TempDir(), "chrome.exe")
+	if err := os.WriteFile(custom, []byte("path fixture, not run"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	setBrowserSettings(browserSettings{Path: custom, Engine: "playwright"})
+	if currentChromiumPath() != custom || loadMyreadingConfig().Engine != "playwright" {
+		t.Fatal("explicit browser preferences did not override automatic defaults")
+	}
+	t.Setenv("MYREADING_ENGINE", "rod")
+	if loadMyreadingConfig().Engine != "rod" {
+		t.Fatal("environment precedence changed")
+	}
+	t.Setenv("MYREADING_ENGINE", "")
+	setBrowserSettings(browserSettings{})
+	if currentChromiumPath() != automaticPath || loadMyreadingConfig().Engine != automaticEngine {
+		t.Fatal("reset did not restore automatic browser selection")
+	}
+}
+
+func TestBrowserSettingsPersistAndSnapshot(t *testing.T) {
+	old := selectedBrowserSettings()
+	t.Cleanup(func() { setBrowserSettings(old) })
+	t.Setenv("MYREADING_ENGINE", "")
+	legacy, err := parsePersistedAppState([]byte(`{"tasks":[],"ui":{"chromiumPath":"old.exe"}}`))
+	if err != nil || legacy.UI.BrowserPath != "" || legacy.UI.BrowserEngine != "" {
+		t.Fatalf("legacy path must not become an explicit override: %v", err)
+	}
+	path := filepath.Join(t.TempDir(), "测试 浏览器.exe")
+	if err := os.WriteFile(path, []byte("not launched"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	legacy.UI.BrowserPath, legacy.UI.BrowserEngine = path, "playwright"
+	raw, err := json.Marshal(legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	restored, err := parsePersistedAppState(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	setBrowserSettings(browserSettings{Path: restored.UI.BrowserPath, Engine: restored.UI.BrowserEngine})
+	captured := selectedBrowserSettings()
+	setBrowserSettings(browserSettings{Engine: "rod"})
+	if chromiumPathForSettings(captured) != path || loadMyreadingConfigForBrowser(captured).Engine != "playwright" {
+		t.Fatal("an already-starting task did not keep its saved path and engine together")
+	}
+}
+
+func TestBrowserSettingsNativeRestart(t *testing.T) {
+	binary := os.Getenv("COMIC_CAPTION_SMOKE_EXE")
+	if binary == "" {
+		t.Skip("set COMIC_CAPTION_SMOKE_EXE for an isolated native launch")
+	}
+	t.Setenv("MYREADING_ENGINE", "")
+	path := filepath.Join(t.TempDir(), "本地 浏览器.exe")
+	if err := os.WriteFile(path, []byte("path fixture, not launched"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	app, root, finish := startCaptionSmokeWithUIState(t, binary, persistedUIState{BrowserPath: path, BrowserEngine: "playwright"})
+	defer finish()
+	hwnd := findCaptionSmokeWindow(t, app, root, "native window caption enabled")
+	log, err := os.ReadFile(filepath.Join(root, "logs", "comic_downloader.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(log), "startup chromium active="+path) || !strings.Contains(string(log), "startup myreading engine=playwright ") {
+		t.Fatal("native startup did not use the saved browser settings")
+	}
+	closeCaptionSmoke(t, hwnd, app)
+	state, err := readPersistedAppState(filepath.Join(root, "runtime", "comic_downloader_state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if state.UI.BrowserPath != path || state.UI.BrowserEngine != "playwright" || len(state.Tasks) != 8 {
+		t.Fatal("native shutdown did not preserve browser settings and the existing task list")
+	}
+	t.Log("Native startup used the saved Unicode path and Playwright preference; shutdown preserved both and all 8 fixture tasks")
 }
 
 func TestWorkspaceQueueLifecycle(t *testing.T) {

@@ -329,7 +329,7 @@ func newFyneUI(manager *Manager, persisted *persistedAppState) *fyneUI {
 		pages:            make(map[string]fyne.CanvasObject),
 		selectedTaskIDs:  make(map[int]bool),
 		autoRetryTaskIDs: make(map[int]bool),
-		chromiumPath:     currentChromiumPath(),
+		chromiumPath:     automaticChromiumPath(),
 		persistedState:   persisted,
 	}
 
@@ -527,6 +527,7 @@ func (ui *fyneUI) makeTopBar() fyne.CanvasObject {
 		widget.NewButtonWithIcon("并发数", theme.SettingsIcon(), func() { ui.showConcurrencyDialog() }),
 		widget.NewButtonWithIcon("更新拦截规则", theme.ViewRefreshIcon(), func() { ui.updateAdblockRulesFromMenu() }),
 		widget.NewButtonWithIcon("导入历史", theme.HistoryIcon(), func() { ui.showImportHistoryDialog() }),
+		widget.NewButtonWithIcon("浏览器", theme.ComputerIcon(), ui.showBrowserSettingsDialog),
 	}
 	return workspacePanel(container.NewHBox(buttons...))
 }
@@ -1824,7 +1825,7 @@ func (ui *fyneUI) applyPersistedUIState() {
 		ui.urlEntry.SetText(draft)
 	}
 	ui.downloadRootDraft = strings.TrimSpace(state.UI.DownloadRootDraft)
-	if preferred := currentChromiumPath(); preferred != "" {
+	if preferred := automaticChromiumPath(); preferred != "" {
 		ui.rememberChromiumPath(preferred)
 	} else if path := strings.TrimSpace(state.UI.ChromiumPath); path != "" {
 		ui.rememberChromiumPath(path)
@@ -1866,6 +1867,7 @@ func (ui *fyneUI) savePersistedStateWithWindow(windowPlacement persistedWindowPl
 	}
 	snapshot := ui.manager.Snapshot()
 	ui.snapshot = snapshot
+	browser := selectedBrowserSettings()
 	state := &persistedAppState{
 		Version:     persistedAppStateVersion,
 		SavedAt:     time.Now(),
@@ -1876,6 +1878,8 @@ func (ui *fyneUI) savePersistedStateWithWindow(windowPlacement persistedWindowPl
 			URLDraft:          strings.TrimSpace(ui.urlEntry.Text),
 			DownloadRootDraft: strings.TrimSpace(ui.downloadRootDraft),
 			ChromiumPath:      strings.TrimSpace(ui.chromiumPathValue()),
+			BrowserPath:       browser.Path,
+			BrowserEngine:     browser.Engine,
 			SelectedTaskIDs:   ui.selectedTaskIDsList(),
 			AutoRetryTaskIDs:  ui.autoRetryTaskIDsList(),
 			Window:            windowPlacement,
@@ -2536,7 +2540,7 @@ func (ui *fyneUI) chromiumPathValue() string {
 			return resolved
 		}
 	}
-	if resolved := currentChromiumPath(); resolved != "" {
+	if resolved := automaticChromiumPath(); resolved != "" {
 		ui.chromiumPath = resolved
 		setChromiumPath(resolved)
 		return resolved
@@ -2564,7 +2568,81 @@ func (ui *fyneUI) rememberChromiumPath(path string) {
 }
 
 func (ui *fyneUI) chromiumReady() bool {
-	return ui.chromiumPathValue() != ""
+	return resolveChromiumExecutablePath(selectedBrowserSettings().Path) != "" || ui.chromiumPathValue() != ""
+}
+
+func (ui *fyneUI) showBrowserSettingsDialog() {
+	if ui.window == nil || ui.closing.Load() || ui.chromiumInstalling.Load() {
+		return
+	}
+	saved := selectedBrowserSettings()
+	path := widget.NewEntry()
+	path.SetPlaceHolder("留空时自动选择 Chromium")
+	path.SetText(saved.Path)
+	path.Validator = func(value string) error {
+		if value = strings.TrimSpace(value); value != "" && (!filepath.IsAbs(value) || resolveChromiumExecutablePath(value) == "") {
+			return fmt.Errorf("请输入有效的 Chromium 完整路径")
+		}
+		return nil
+	}
+	const automatic = "跟随 config.json"
+	engine := widget.NewSelect([]string{automatic, "rod", "playwright"}, nil)
+	engine.SetSelected(automatic)
+	if saved.Engine == "rod" || saved.Engine == "playwright" {
+		engine.SetSelected(saved.Engine)
+	}
+	active := currentChromiumPath()
+	if active == "" {
+		active = "未找到"
+	}
+	message := "当前路径：" + active + "\n当前引擎：" + loadMyreadingConfig().Engine + "\n设置对后续启动的任务生效。"
+	if strings.TrimSpace(os.Getenv("MYREADING_ENGINE")) != "" {
+		message += "\nMYREADING_ENGINE 环境变量会优先于此处的引擎设置。"
+	}
+	if persistedStateReadOnly.Load() {
+		message += "\n任务记录受保护，本次更改仅在当前运行中有效。"
+	}
+	info := widget.NewLabel(message)
+	info.Wrapping = fyne.TextWrapBreak
+	browse := widget.NewButtonWithIcon("选择目录", theme.FolderOpenIcon(), func() {
+		dialog.ShowFolderOpen(func(uri fyne.ListableURI, err error) {
+			if err != nil {
+				dialog.ShowError(err, ui.window)
+			} else if uri != nil {
+				path.SetText(uri.Path())
+			}
+		}, ui.window)
+	})
+	form := dialog.NewForm("浏览器设置", "应用", "取消", []*widget.FormItem{
+		widget.NewFormItem("", info), widget.NewFormItem("浏览器路径", path),
+		widget.NewFormItem("", browse), widget.NewFormItem("引擎", engine),
+	}, func(ok bool) {
+		if !ok || ui.closing.Load() || ui.chromiumInstalling.Load() {
+			return
+		}
+		value := strings.TrimSpace(path.Text)
+		settings := browserSettings{Path: resolveChromiumExecutablePath(value), Engine: engine.Selected}
+		if settings.Engine == automatic {
+			settings.Engine = ""
+		}
+		if value != "" && settings.Path == "" {
+			dialog.ShowError(fmt.Errorf("浏览器路径已失效"), ui.window)
+			return
+		}
+		apply := func() {
+			setBrowserSettings(settings)
+			ui.requestPersist()
+			ui.setStatus("浏览器设置已更新")
+		}
+		if settings.Path == "" || settings.Path == saved.Path {
+			apply()
+			return
+		}
+		ui.probeSelectedChromium(settings.Path, func(string) { apply() })
+	}, ui.window)
+	_, area := ui.window.Canvas().InteractiveArea()
+	form.Resize(fyne.NewSize(620, 310).Min(area))
+	form.Show()
 }
 
 func (ui *fyneUI) ensureChromiumReady(onReady func()) bool {
@@ -2650,44 +2728,54 @@ func (ui *fyneUI) chooseChromiumDirectory(onReady func()) {
 			dialog.ShowError(err, ui.window)
 			return
 		}
-		if uri == nil || ui.closing.Load() || !ui.chromiumInstalling.CompareAndSwap(false, true) {
+		if uri == nil {
 			return
 		}
-		selected := strings.TrimSpace(uri.Path())
-		ctx, cancel := context.WithCancel(context.Background())
-		done := make(chan struct{})
-		ui.chromiumProbeCancel, ui.chromiumProbeDone = cancel, done
-		go func() {
-			defer close(done)
-			defer cancel()
-			resolved := resolveChromiumExecutablePath(selected)
-			var probeErr error
-			if resolved == "" {
-				probeErr = fmt.Errorf("chrome.exe was not found in %s", selected)
-			} else {
-				probeErr = verifyChromiumExecutableContext(ctx, resolved, 30*time.Second)
+		ui.probeSelectedChromium(uri.Path(), func(resolved string) {
+			ui.rememberChromiumPath(resolved)
+			ui.setStatus("Chromium 路径已更新")
+			if onReady != nil {
+				onReady()
 			}
-			ui.runOnMain(func() {
-				ui.chromiumProbeCancel, ui.chromiumProbeDone = nil, nil
-				ui.chromiumInstalling.Store(false)
-				if ui.closing.Load() {
-					return
-				}
-				if probeErr != nil {
-					dialog.ShowError(probeErr, ui.window)
-					return
-				}
-				ui.rememberChromiumPath(resolved)
-				ui.setStatus("Chromium \u8def\u5f84\u5df2\u66f4\u65b0")
-				if onReady != nil {
-					onReady()
-				}
-				dialog.ShowInformation("Chromium \u5df2\u5c31\u7eea", "\u6240\u9009 Chromium \u8def\u5f84\u9a8c\u8bc1\u6210\u529f\u3002", ui.window)
-			})
-		}()
+			dialog.ShowInformation("Chromium 已就绪", "所选 Chromium 路径验证成功。", ui.window)
+		})
 	}, ui.window)
 	dlg.SetOnClosed(func() { ui.chromiumSetupActive.Store(false) })
 	dlg.Show()
+}
+
+func (ui *fyneUI) probeSelectedChromium(selected string, onReady func(string)) {
+	if ui.closing.Load() || !ui.chromiumInstalling.CompareAndSwap(false, true) {
+		return
+	}
+	ui.setStatus("正在验证 Chromium…")
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	ui.chromiumProbeCancel, ui.chromiumProbeDone = cancel, done
+	go func() {
+		defer close(done)
+		defer cancel()
+		resolved := resolveChromiumExecutablePath(selected)
+		var probeErr error
+		if resolved == "" {
+			probeErr = fmt.Errorf("chrome.exe was not found in %s", selected)
+		} else {
+			probeErr = verifyChromiumExecutableContext(ctx, resolved, 30*time.Second)
+		}
+		ui.runOnMain(func() {
+			ui.chromiumProbeCancel, ui.chromiumProbeDone = nil, nil
+			ui.chromiumInstalling.Store(false)
+			if ui.closing.Load() {
+				return
+			}
+			if probeErr != nil {
+				ui.setStatus("Chromium 验证失败，未更改浏览器设置")
+				dialog.ShowError(probeErr, ui.window)
+				return
+			}
+			onReady(resolved)
+		})
+	}()
 }
 func (ui *fyneUI) runSelectedAction(action string) {
 	ui.runSelectedActionMulti(action)
