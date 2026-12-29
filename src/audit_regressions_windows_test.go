@@ -79,12 +79,12 @@ func TestAuditPageProvenanceAndCompleteDecode(t *testing.T) {
 		}
 	}
 	task := Task{ID: 7, URL: s.URL + "/comic"}
-	first := myreadingTaskOutputDir(root, "Same Title", task, []string{"a", "b"})
-	if first == myreadingTaskOutputDir(root, "Same Title", task, []string{"b", "a"}) {
+	first := mustReserveMyreadingOutput(t, root, "Same Title", task, []string{"a", "b"})
+	if first == mustReserveMyreadingOutput(t, root, "Same Title", task, []string{"b", "a"}) {
 		t.Fatal("changed page order reused output directory")
 	}
 	task.ID++
-	if first == myreadingTaskOutputDir(root, "Same Title", task, []string{"a", "b"}) {
+	if first == mustReserveMyreadingOutput(t, root, "Same Title", task, []string{"a", "b"}) {
 		t.Fatal("different task reused output directory")
 	}
 }

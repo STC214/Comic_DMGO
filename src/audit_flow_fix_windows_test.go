@@ -239,7 +239,7 @@ func TestTaskFlowFixRecognizesOnlyItsLegacyUntitledDirectory(t *testing.T) {
 	task := Task{ID: 23, URL: "https://myreadingmanga.info/legacy-fixture/"}
 	images := []string{"http://127.0.0.1/old.png"}
 	const title = "myreading-20261203-232315"
-	task.OutputDir = myreadingTaskOutputDir(root, title, task, images)
+	task.OutputDir = legacyMyreadingTaskOutputDir(root, title, task, images)
 	if err := os.MkdirAll(task.OutputDir, 0700); err != nil {
 		t.Fatal(err)
 	}

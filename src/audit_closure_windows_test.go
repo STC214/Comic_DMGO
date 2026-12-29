@@ -135,7 +135,7 @@ func TestClosureImageURLRefreshKeepsOutput(t *testing.T) {
 	var paths []string
 	for _, token := range []string{"first", "second", "second"} {
 		images := []string{srv.URL + "/page.png?token=" + token}
-		out := myreadingTaskOutputDir(root, "Fixture", task, images)
+		out := mustReserveMyreadingOutput(t, root, "Fixture", task, images)
 		paths = append(paths, out)
 		if n, _, err := downloadMyreadingImages(context.Background(), nil, images, task.URL, out, nil, 1, func(int, int, int64, int64) {}, nil); n != 1 || err != nil {
 			t.Fatalf("download: %d %v", n, err)
@@ -150,7 +150,7 @@ func TestClosureImageURLRefreshKeepsOutput(t *testing.T) {
 			t.Fatalf("duplicate copy missing: %v", err)
 		}
 	}
-	if myreadingTaskOutputDir(root, "Fixture", task, []string{srv.URL + "/page.png?page=1"}) == myreadingTaskOutputDir(root, "Fixture", task, []string{srv.URL + "/page.png?page=2"}) {
+	if mustReserveMyreadingOutput(t, root, "Fixture", task, []string{srv.URL + "/page.png?page=1"}) == mustReserveMyreadingOutput(t, root, "Fixture", task, []string{srv.URL + "/page.png?page=2"}) {
 		t.Fatal("content selectors were removed from directory identity")
 	}
 	t.Logf("token refresh revalidated once; unchanged full URL reused; requests=%d", requests)

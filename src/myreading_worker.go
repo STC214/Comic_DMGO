@@ -620,10 +620,8 @@ func (m *Manager) runGoMyreadingTask(id int, task Task, adapter siteAdapter) {
 		title = fallbackMyreadingTitle(root, task, images)
 		m.setTitle(id, title)
 	}
-	// Existing title-only directories are left intact. They do not prove
-	// ownership of their numbered files and are not resume candidates.
-	out := myreadingTaskOutputDir(root, title, task, images)
-	if err = os.MkdirAll(out, 0o755); err != nil {
+	out, err := reserveMyreadingTaskOutputDir(root, title, task, images)
+	if err != nil {
 		m.setState(id, TaskError, .45, "output: "+err.Error())
 		return
 	}
@@ -839,7 +837,7 @@ func sanitizePathComponent(s string) string {
 	return s
 }
 
-func myreadingTaskOutputDir(root, title string, task Task, images []string) string {
+func legacyMyreadingTaskOutputDir(root, title string, task Task, images []string) string {
 	key := sha256.Sum256([]byte(strings.TrimSpace(task.URL)))
 	pages := sha256.New()
 	for _, imageURL := range images {
@@ -868,7 +866,7 @@ func fallbackMyreadingTitle(root string, task Task, images []string) string {
 	if _, stamp, ok := strings.Cut(prior, "-myreading-"); ok {
 		if _, err := time.Parse("20060102-150405", stamp); err == nil {
 			title := "myreading-" + stamp
-			expected := myreadingTaskOutputDir(root, title, task, images)
+			expected := legacyMyreadingTaskOutputDir(root, title, task, images)
 			// Only recognize a legacy path recomputed from this task, root
 			// and image list. Never use an arbitrary stored output directory.
 			if filepath.Clean(task.OutputDir) == filepath.Clean(expected) {

@@ -25,16 +25,17 @@ func TestDec4OutputPathClipsWindowsUTF16Component(t *testing.T) {
 	root := t.TempDir()
 	task := Task{ID: 42, URL: "https://myreadingmanga.info/local-title-fixture/"}
 	images := []string{"http://127.0.0.1/page.png"}
-	short := filepath.Base(myreadingTaskOutputDir(root, "短标题", task, images))
-	if !strings.HasSuffix(short, "-短标题") {
+	short := filepath.Base(mustReserveMyreadingOutput(t, root, "短标题", task, images))
+	if short != "短标题" {
 		t.Fatalf("ordinary title changed: %q", short)
 	}
-	out := myreadingTaskOutputDir(root, strings.Repeat("😀", 120), task, images)
+	out := mustReserveMyreadingOutput(t, root, strings.Repeat("😀", 120), task, images)
 	if units := len(utf16.Encode([]rune(filepath.Base(out)))); units > 255 {
 		t.Fatalf("directory still too long: %d UTF-16 units", units)
 	}
-	if err := os.MkdirAll(out, 0700); err != nil {
-		t.Fatal(err)
+	reserved := filepath.Base(mustReserveMyreadingOutput(t, root, "NUL.txt", task, images))
+	if reserved != "_NUL.txt" {
+		t.Fatalf("Windows reserved filename was not escaped: %q", reserved)
 	}
 }
 
