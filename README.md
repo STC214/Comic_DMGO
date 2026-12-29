@@ -26,6 +26,8 @@ Windows 漫画下载器。目前 `myreadingmanga` 下载链路由 Go 实现，�
 7. 已存在且校验通过的图片直接复用，支持任务重试和断点续传。
 8. 任务结束、失败或取消后关闭浏览器并清理任务 profile 和相关进程。
 
+Rod 会按请求 ID 区分同一图片地址的多次请求。前一次请求取消后，后续收到的完整响应仍可使用；`206` 或带 `Content-Range` 的部分响应不会当作完整图片保存。
+
 ## 实时下载速度
 
 - Rod 和 Playwright 通过 CDP `Network.dataReceived` 报告单张图片传输中的字节增量。
@@ -54,16 +56,15 @@ Windows 漫画下载器。目前 `myreadingmanga` 下载链路由 Go 实现，�
 
 `pageTimeoutSeconds` 限制每次阅读页采集（导航和图片地址加载），不是单张图片的下载时限。任务总时限仍按 `pageTimeoutSeconds × maxPages` 计算。
 
-浏览器选择优先级：
+### 浏览器选择与资料复用
 
-1. 程序目录下的 `runtime\chromium\chrome.exe`。
-2. 开发期原项目 Chromium。
-3. UI 中保存的浏览器路径。
-4. 系统 Chrome、Edge、Chromium 或 Brave。
-
-因此便携包始终优先使用包内 Chromium。
+正式便携包不内置浏览器。有多个浏览器时，可在顶部「浏览器」手动选择路径和引擎。有效的手动路径优先，设置对后续启动的任务生效。未设置有效路径时，程序会自动查找兼容浏览器；开发环境和旧目录也可能使用已有的 Chromium。
 
 手动选择 Chromium 时，版本探测在后台运行。超时仍为 30 秒；超时或退出时会取消并等待探测子进程。自动安装探测失败时保留旧安装。
+
+程序通过 EXE 产品信息区分 Chromium、Chrome、Edge 和 Brave，不凭目录名猜测。会读取浏览器的 `Local State` 来识别活动资料夹，不要求目录名为 `Default`。同一产品和渠道升级或改变安装目录时，后续任务可继续使用兼容的应用资料；找到多个候选资料目录时不会随意选用。
+
+验证仍须由用户在浏览器中完成。任务浏览器关闭后，程序会按条件保存应用自己的资料，不写回日常浏览器资料。验证成功后即使图片下载失败，已确认的资料仍可供后续任务复用。首次运行、换用不兼容的浏览器资料或站点要求重新验证时，仍可能弹出验证窗口。
 
 ## 构建与测试
 
@@ -84,7 +85,7 @@ yyyyMMddHHmmss
 
 ## 开发环境运行
 
-默认 Rod 线路不需要额外安装。Playwright 开发线路首次使用可执行：
+两条线路都需要兼容的浏览器。默认 Rod 线路不需要额外安装 Playwright 驱动；Playwright 开发线路首次使用可执行：
 
 ```powershell
 .\scripts\setup-playwright.ps1
@@ -103,7 +104,6 @@ yyyyMMddHHmmss
 便携包包括：
 
 - `Comic_PC.exe`
-- 不包含浏览器；使用系统或手动选择的 Chromium 系浏览器
 - Playwright 驱动及 Node.js
 - Rod 和 Playwright 所需资源
 - 字体、配置及可写运行目录
@@ -121,6 +121,20 @@ yyyyMMddHHmmss
 ```
 
 正式发布和部署仅使用无浏览器包。打包会核对同一次构建生成的版本和 EXE 校验值，即使开发机的 `runtime\chromium` 存在也不会打入发布包。用 `scripts/deploy-portable.ps1` 更新已安装的同结构目录，先预检，再带 `-Apply` 执行；它不覆盖任务、配置和外置浏览器设置。
+
+### 更新、回退与清理
+
+更新前先退出程序，解压新版 ZIP，并指定安装目录之外的新备份目录。部署脚本仅接受无浏览器包；如果旧安装仍有内置浏览器，它会停止，不会自动删除。
+
+```powershell
+# $bundle：解压后的便携目录；$install：现有安装目录；$backup：安装目录之外的备份路径
+.\scripts\deploy-portable.ps1 -Bundle $bundle -Destination $install -BackupDirectory $backup
+.\scripts\deploy-portable.ps1 -Bundle $bundle -Destination $install -BackupDirectory $backup -Apply
+# 需要回退程序文件时：
+.\scripts\deploy-portable.ps1 -Destination $install -BackupDirectory $backup -Rollback -Apply
+```
+
+需要腾出空间时，优先检查已不再用于回退的旧 `.tmp\update-*`、旧 EXE 备份，以及确认已无对应任务的 `task-<ID>` 浏览器资料目录。只有确认不再使用旧流程、也不再需要回滚到旧流程时，才清理旧版 `verified-base`。请保留最近的回退副本、`runtime\comic_downloader_state.json`、现用的 `verified-<标识>`、下载内容及 `runtime\playwright`。即使当前用 Rod，Playwright 仍是发布包和部署校验的一部分。
 
 下载续传只会复用同一任务及同一页来源的已验证文件。旧版按标题命名的下载目录不会被自动搬迁或覆盖。若启动时任务记录读取失败，程序会保留原文件，并暂停本次运行的自动保存。
 
