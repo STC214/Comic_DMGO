@@ -79,8 +79,65 @@ func TestWorkspaceBrowserButtonSharesToolbarRow(t *testing.T) {
 		}
 	}
 	test.Tap(buttons[4])
-	if ui.window.Canvas().Overlays().Top() == nil {
-		t.Fatal("browser settings did not open")
+	popup, ok := ui.window.Canvas().Overlays().Top().(*widget.PopUp)
+	if !ok {
+		t.Fatal("browser settings did not open as a modal")
+	}
+	var path *widget.Entry
+	var browse, apply, cancel *widget.Button
+	var validation, engineHeading *widget.Label
+	var scan func(fyne.CanvasObject)
+	scan = func(obj fyne.CanvasObject) {
+		switch v := obj.(type) {
+		case *fyne.Container:
+			for _, child := range v.Objects {
+				scan(child)
+			}
+		case *widget.Entry:
+			path = v
+		case *widget.Label:
+			if v.Importance == widget.DangerImportance {
+				validation = v
+			}
+			if v.Text == "浏览器引擎" {
+				engineHeading = v
+			}
+		case *widget.Button:
+			switch v.Text {
+			case "选择目录":
+				browse = v
+			case "应用":
+				apply = v
+			case "取消":
+				cancel = v
+			}
+		}
+	}
+	scan(popup.Content)
+	if path == nil || browse == nil || apply == nil || cancel == nil || validation == nil || engineHeading == nil || apply.Importance != widget.HighImportance {
+		t.Fatal("browser settings controls or primary button styling are missing")
+	}
+	if path.Position().Y != browse.Position().Y || path.Position().X >= browse.Position().X {
+		t.Fatal("path field and native directory button are not on the same row")
+	}
+	path.SetText("relative\\chrome.exe")
+	if !apply.Disabled() {
+		t.Fatal("invalid path did not disable Apply")
+	}
+	ui.window.Canvas().Capture()
+	position := app.Driver().AbsolutePositionForObject
+	if strings.TrimSpace(validation.Text) == "" || !validation.Visible() || validation.Size().Height <= 0 ||
+		position(validation).Y < position(path).Y+path.Size().Height ||
+		position(validation).Y+validation.Size().Height > position(engineHeading).Y {
+		t.Fatal("validation message is not visible between the path and engine controls")
+	}
+	path.SetText("")
+	if apply.Disabled() || strings.TrimSpace(validation.Text) != "" {
+		t.Fatal("automatic selection should be valid")
+	}
+	test.Tap(cancel)
+	if ui.window.Canvas().Overlays().Top() != nil {
+		t.Fatal("Cancel did not close the browser settings")
 	}
 }
 
@@ -376,6 +433,7 @@ func TestWorkspacePreview(t *testing.T) {
 	ui.statusLabel.SetText(strings.Repeat("示例状态：下载任务正在运行 · ", 6))
 	ui.caption.Show() // Render the installed caption; the software driver has no HWND.
 	window := test.NewWindow(ui.root)
+	ui.window = window
 	defer window.Close()
 	for _, sample := range []struct {
 		name string
@@ -384,6 +442,7 @@ func TestWorkspacePreview(t *testing.T) {
 		{"workspace-compact.png", fyne.NewSize(600, 620)},
 		{"workspace-wide.png", fyne.NewSize(1000, 740)},
 		{"workspace-empty.png", fyne.NewSize(520, 520)},
+		{"browser-settings-compact.png", fyne.NewSize(520, 520)},
 	} {
 		if sample.name == "workspace-empty.png" {
 			ui.snapshot = AppState{}
@@ -393,6 +452,9 @@ func TestWorkspacePreview(t *testing.T) {
 			ui.setStatus("就绪")
 		}
 		window.Resize(sample.size)
+		if sample.name == "browser-settings-compact.png" {
+			ui.showBrowserSettingsDialog()
+		}
 		img := window.Canvas().Capture()
 		if img.Bounds().Dx() != int(sample.size.Width) || img.Bounds().Dy() != int(sample.size.Height) {
 			t.Fatalf("preview %s has unexpected size %v", sample.name, img.Bounds())
