@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,8 +11,10 @@ import (
 	"io"
 	"log"
 	"mime"
+	"net"
 	"net/http"
 	"net/http/cookiejar"
+	"net/http/httptrace"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -1038,6 +1041,69 @@ func myreadingFallbackProxy(raw string) (*http.Transport, error) {
 	return transport, nil
 }
 
+type myreadingHTTPImageTrace struct {
+	start   time.Time
+	mu      sync.Mutex
+	events  []string
+	omitted int
+}
+
+func (t *myreadingHTTPImageTrace) add(phase, detail string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if len(t.events) >= 24 {
+		t.omitted++
+		return
+	}
+	t.events = append(t.events, fmt.Sprintf("+%dms %s%s", time.Since(t.start).Milliseconds(), phase, detail))
+}
+
+func (t *myreadingHTTPImageTrace) context(ctx context.Context) context.Context {
+	return httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		GetConn:  func(string) { t.add("get-conn", "") },
+		DNSStart: func(httptrace.DNSStartInfo) { t.add("dns-start", "") },
+		DNSDone: func(i httptrace.DNSDoneInfo) {
+			t.add("dns-done", fmt.Sprintf(" addresses=%d coalesced=%t errorType=%T", len(i.Addrs), i.Coalesced, i.Err))
+		},
+		ConnectStart: func(network, _ string) { t.add("connect-start", " network="+network) },
+		ConnectDone: func(network, _ string, err error) {
+			t.add("connect-done", fmt.Sprintf(" network=%s errorType=%T", network, err))
+		},
+		TLSHandshakeStart: func() { t.add("tls-start", "") },
+		TLSHandshakeDone: func(s tls.ConnectionState, err error) {
+			t.add("tls-done", fmt.Sprintf(" version=%x alpn=%q errorType=%T", s.Version, s.NegotiatedProtocol, err))
+		},
+		GotConn: func(i httptrace.GotConnInfo) {
+			t.add("got-conn", fmt.Sprintf(" reused=%t idle=%t", i.Reused, i.WasIdle))
+		},
+		WroteRequest: func(i httptrace.WroteRequestInfo) {
+			t.add("write-request", fmt.Sprintf(" errorType=%T", i.Err))
+		},
+		GotFirstResponseByte: func() { t.add("first-response-byte", "") },
+	})
+}
+
+func (t *myreadingHTTPImageTrace) diagnostic(index, total, attempt, retries int, stage string, hasBrowserFailure, explicitProxy bool, resp *http.Response, bodyBytes int64, err error) {
+	var netErr net.Error
+	timeout := errors.As(err, &netErr) && netErr.Timeout()
+	var opErr *net.OpError
+	op := ""
+	if errors.As(err, &opErr) {
+		op = opErr.Op
+	}
+	status, contentLength, contentRange, protocol := 0, int64(-1), false, ""
+	if resp != nil {
+		status, contentLength, protocol = resp.StatusCode, resp.ContentLength, resp.Proto
+		contentRange = len(resp.Header.Values("Content-Range")) > 0
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	log.Printf("myreading HTTP image diagnostic image=%d/%d attempt=%d/%d stage=%s browserFallback=%t explicitProxy=%t elapsedMs=%d status=%d protocol=%q contentLength=%d contentRange=%t bodyBytes=%d timeout=%t canceled=%t unexpectedEOF=%t networkOp=%q errorType=%T omitted=%d timeline=%q",
+		index, total, attempt, retries, stage, hasBrowserFailure, explicitProxy, time.Since(t.start).Milliseconds(), status,
+		protocol, contentLength, contentRange, bodyBytes, timeout, errors.Is(err, context.Canceled), errors.Is(err, io.ErrUnexpectedEOF),
+		op, err, t.omitted, t.events)
+}
+
 func downloadMyreadingImagesFromPages(ctx context.Context, browser myreadingBrowser, images []string, taskURL string, imageSources map[string]string, proxy, out string, cookies []browserCookie, retries int, progress func(int, int, int64, int64), transferProgress func(int64)) (int, int64, error) {
 	recordDir := filepath.Join(out, ".comic-pages")
 	if err := os.MkdirAll(recordDir, 0755); err != nil {
@@ -1162,8 +1228,13 @@ func downloadMyreadingImagesFromPages(ctx context.Context, browser myreadingBrow
 			if err := ctx.Err(); err != nil {
 				return i, totalBytes, err
 			}
-			req, err := http.NewRequestWithContext(ctx, http.MethodGet, raw, nil)
+			trace := myreadingHTTPImageTrace{start: time.Now()}
+			diagnose := func(stage string, resp *http.Response, size int64, err error) {
+				trace.diagnostic(i+1, len(images), attempt, retries, stage, browserFailure != nil, strings.TrimSpace(proxy) != "", resp, size, err)
+			}
+			req, err := http.NewRequestWithContext(trace.context(ctx), http.MethodGet, raw, nil)
 			if err != nil {
+				diagnose("build-request", nil, 0, err)
 				return i, totalBytes, err
 			}
 			if referrer != "" {
@@ -1172,6 +1243,7 @@ func downloadMyreadingImagesFromPages(ctx context.Context, browser myreadingBrow
 			req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/145 Safari/537.36")
 			resp, err := client.Do(req)
 			if err != nil {
+				diagnose("await-response", resp, 0, err)
 				last = err
 				if attempt == retries {
 					break // There is no subsequent request to delay.
@@ -1184,6 +1256,7 @@ func downloadMyreadingImagesFromPages(ctx context.Context, browser myreadingBrow
 				continue
 			}
 			if responseErr := validateMyreadingImageResponse(resp.StatusCode, len(resp.Header.Values("Content-Range")) > 0); responseErr != nil {
+				diagnose("response-check", resp, 0, responseErr)
 				last = responseErr
 				resp.Body.Close()
 				if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
@@ -1206,11 +1279,13 @@ func downloadMyreadingImagesFromPages(ctx context.Context, browser myreadingBrow
 			if resp.ContentLength > maxMyreadingImageBytes {
 				resp.Body.Close()
 				last = fmt.Errorf("image %d exceeds download limit", i+1)
+				diagnose("size-limit", resp, 0, last)
 				break
 			}
 			f, ferr := os.CreateTemp(out, ".download-page-*")
 			if ferr != nil {
 				resp.Body.Close()
+				diagnose("create-temp", resp, 0, ferr)
 				return i, totalBytes, ferr
 			}
 			tmp := f.Name()
@@ -1226,6 +1301,7 @@ func downloadMyreadingImagesFromPages(ctx context.Context, browser myreadingBrow
 			if cerr != nil {
 				os.Remove(tmp)
 				last = cerr
+				diagnose("read-or-write-body", resp, n, cerr)
 				continue
 			}
 			if err = ctx.Err(); err != nil {
@@ -1236,15 +1312,20 @@ func downloadMyreadingImagesFromPages(ctx context.Context, browser myreadingBrow
 			if validationErr != nil {
 				_ = os.Remove(tmp)
 				last = fmt.Errorf("image %d validation: %w", i+1, validationErr)
+				diagnose("validate-image", resp, n, validationErr)
 				continue
 			}
 			name := fmt.Sprintf("%04d%s", i+1, ext)
 			if err = publishMyreadingPage(ctx, tmp, out, recordPath, name, record.Name, source); err != nil {
 				os.Remove(tmp)
+				diagnose("publish-image", resp, n, err)
 				return i, totalBytes, err
 			}
 			_ = os.Remove(tmp) // Matching unmanaged images only publish a record.
 			totalBytes += n
+			if browserFailure != nil {
+				diagnose("complete", resp, n, nil)
+			}
 			last = nil
 			break
 		}

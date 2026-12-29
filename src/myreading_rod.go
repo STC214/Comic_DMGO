@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/base64"
 	"fmt"
 	"io"
 	"log"
@@ -32,6 +33,30 @@ type rodMyreadingBrowser struct {
 	adblockPaused atomic.Bool
 	adblockHits   atomic.Uint64
 	adblockHost   adblockPageHost
+	imageFetchMu  sync.Mutex
+	imageFetch    *rodImageFetchTrace
+}
+
+type rodImageFetchTrace struct {
+	target  string
+	start   time.Time
+	events  []string
+	omitted int
+}
+
+func (b *rodMyreadingBrowser) recordImageFetch(e *proto.FetchRequestPaused, action string, err error) {
+	b.imageFetchMu.Lock()
+	defer b.imageFetchMu.Unlock()
+	d := b.imageFetch
+	if d == nil || d.target != e.Request.URL {
+		return
+	}
+	if len(d.events) >= 16 {
+		d.omitted++
+		return
+	}
+	d.events = append(d.events, fmt.Sprintf("+%dms %s networkID=%q type=%q errorType=%T",
+		time.Since(d.start).Milliseconds(), action, e.NetworkID, e.ResourceType, err))
 }
 
 func (b *rodMyreadingBrowser) installAdblock(ctx context.Context, rules *adblockRules) error {
@@ -57,7 +82,10 @@ func (b *rodMyreadingBrowser) installAdblock(ctx context.Context, rules *adblock
 				b.adblockHost.set(e.Request.URL)
 			}
 			if !b.adblockPaused.Load() && rules.blocksForPage(e.Request.URL, string(e.ResourceType), b.adblockHost.get()) {
-				if err := (proto.FetchFailRequest{RequestID: e.RequestID, ErrorReason: proto.NetworkErrorReasonBlockedByClient}).Call(call); err == nil {
+				b.recordImageFetch(&e, "block-attempt", nil)
+				err := (proto.FetchFailRequest{RequestID: e.RequestID, ErrorReason: proto.NetworkErrorReasonBlockedByClient}).Call(call)
+				b.recordImageFetch(&e, "block-result", err)
+				if err == nil {
 					call.CancelTimeout()
 					b.adblockHits.Add(1)
 					continue
@@ -67,6 +95,7 @@ func (b *rodMyreadingBrowser) installAdblock(ctx context.Context, rules *adblock
 			call = p.Timeout(3 * time.Second)
 			err := (proto.FetchContinueRequest{RequestID: e.RequestID}).Call(call)
 			call.CancelTimeout()
+			b.recordImageFetch(&e, "continue-result", err)
 			if err != nil && ctx.Err() == nil {
 				b.pauseAdblock(true)
 				call = p.Timeout(3 * time.Second)
@@ -389,57 +418,282 @@ func (b *rodMyreadingBrowser) CurrentSnapshot(ctx context.Context) (myreadingSna
 	return b.currentSnapshot(b.page.Context(ctx).Timeout(90 * time.Second))
 }
 
-func (b *rodMyreadingBrowser) Resource(ctx context.Context, rawURL string, transferred func(int64)) ([]byte, string, error) {
+// Written by the event listener and logged only after that listener exits.
+// Do not retain URLs, response bodies, or header values in this diagnostic.
+type rodImageNetworkDiagnostic struct {
+	matchedRequests, matchedResponses, unpairedURLResponses int
+	status, unpairedStatus                                  int
+	hasContentRange, fromDiskCache, fromServiceWorker       bool
+	loadingFailed                                           bool
+	start                                                   time.Time
+	ids                                                     map[proto.NetworkRequestID]bool
+	trace                                                   []string
+	omitted                                                 int
+	extras                                                  [16]rodImageExtraStatus
+	extraIndex                                              int
+}
+
+type rodImageExtraStatus struct {
+	id     proto.NetworkRequestID
+	status int
+	at     time.Duration
+}
+
+func (d *rodImageNetworkDiagnostic) record(kind string, id proto.NetworkRequestID, format string, args ...any) {
+	d.recordAt(time.Since(d.start), kind, id, format, args...)
+}
+
+func (d *rodImageNetworkDiagnostic) recordAt(at time.Duration, kind string, id proto.NetworkRequestID, format string, args ...any) {
+	entry := fmt.Sprintf("+%dms %s id=%q %s", at.Milliseconds(), kind, id, fmt.Sprintf(format, args...))
+	const capacity = 32
+	if len(d.trace) == capacity {
+		// Keep the beginning and the latest terminal evidence when requests repeat.
+		copy(d.trace[8:], d.trace[9:])
+		d.trace[capacity-1] = entry
+		d.omitted++
+		return
+	}
+	d.trace = append(d.trace, entry)
+}
+
+func (d *rodImageNetworkDiagnostic) track(id proto.NetworkRequestID) bool {
+	if id == "" {
+		return false
+	}
+	if d.ids[id] {
+		return true
+	}
+	if len(d.ids) >= 32 {
+		d.omitted++
+		return false
+	}
+	if d.ids == nil {
+		d.ids = make(map[proto.NetworkRequestID]bool)
+	}
+	d.ids[id] = true
+	first := max(0, d.extraIndex-len(d.extras))
+	for i := first; i < d.extraIndex; i++ {
+		extra := d.extras[i%len(d.extras)]
+		if extra.id == id {
+			d.recordAt(extra.at, "wire-response-early", id, "status=%d", extra.status)
+		}
+	}
+	return true
+}
+
+func (d *rodImageNetworkDiagnostic) observeExtra(e *proto.NetworkResponseReceivedExtraInfo) {
+	if d.ids[e.RequestID] {
+		d.record("wire-response", e.RequestID, "status=%d addressSpace=%q", e.StatusCode, e.ResourceIPAddressSpace)
+		return
+	}
+	d.extras[d.extraIndex%len(d.extras)] = rodImageExtraStatus{e.RequestID, e.StatusCode, time.Since(d.start)}
+	d.extraIndex++
+}
+
+func (d *rodImageNetworkDiagnostic) observeRequest(target string, e *proto.NetworkRequestWillBeSent) {
+	if e.Request == nil || (e.Request.URL != target && !d.ids[e.RequestID]) || !d.track(e.RequestID) {
+		return
+	}
+	var initiator proto.NetworkInitiatorType
+	if e.Initiator != nil {
+		initiator = e.Initiator.Type
+	}
+	redirectStatus := 0
+	if e.RedirectResponse != nil {
+		redirectStatus = e.RedirectResponse.Status
+	}
+	d.record("request", e.RequestID, "target=%t method=%q type=%q initiator=%q frame=%q loader=%q redirectStatus=%d cdpTime=%.6f",
+		e.Request.URL == target, e.Request.Method, e.Type, initiator, e.FrameID, e.LoaderID, redirectStatus, e.Timestamp)
+}
+
+func rodImageNetError(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	if !strings.HasPrefix(raw, "net::ERR_") || len(raw) > 100 {
+		return "unrecognized"
+	}
+	for _, r := range strings.TrimPrefix(raw, "net::ERR_") {
+		if (r < 'A' || r > 'Z') && (r < '0' || r > '9') && r != '_' {
+			return "unrecognized"
+		}
+	}
+	return raw
+}
+
+func (d *rodImageNetworkDiagnostic) observeFailure(e *proto.NetworkLoadingFailed) {
+	if !d.ids[e.RequestID] {
+		return
+	}
+	var cors proto.NetworkCorsError
+	if e.CorsErrorStatus != nil {
+		cors = e.CorsErrorStatus.CorsError
+	}
+	d.record("loading-failed", e.RequestID, "errorText=%q canceled=%t blockedReason=%q corsError=%q type=%q cdpTime=%.6f",
+		rodImageNetError(e.ErrorText), e.Canceled, e.BlockedReason, cors, e.Type, e.Timestamp)
+}
+
+func (d *rodImageNetworkDiagnostic) traceResponse(target string, e *proto.NetworkResponseReceived) {
+	r := e.Response
+	if r == nil || (r.URL != target && !d.ids[e.RequestID]) || !d.track(e.RequestID) {
+		return
+	}
+	d.record("response", e.RequestID, "target=%t status=%d contentRange=%t type=%q mime=%q protocol=%q reused=%t diskCache=%t worker=%t workerSource=%q prefetch=%t encodedBytes=%.0f extraInfo=%t cdpTime=%.6f",
+		r.URL == target, r.Status, rodImageHasContentRange(r.Headers), e.Type, r.MIMEType, r.Protocol, r.ConnectionReused, r.FromDiskCache, r.FromServiceWorker,
+		r.ServiceWorkerResponseSource, r.FromPrefetchCache, r.EncodedDataLength, e.HasExtraInfo, e.Timestamp)
+}
+
+func rodImageHasContentRange(headers proto.NetworkHeaders) bool {
+	for key := range headers {
+		if strings.EqualFold(key, "Content-Range") {
+			return true
+		}
+	}
+	return false
+}
+
+func (d *rodImageNetworkDiagnostic) observeResponse(requestID proto.NetworkRequestID, target string, e *proto.NetworkResponseReceived) (accepted bool, matched bool) {
+	if e.Response == nil {
+		return false, false
+	}
+	if requestID == "" || e.RequestID != requestID {
+		if e.Response.URL == target {
+			d.unpairedURLResponses++
+			d.unpairedStatus = e.Response.Status
+		}
+		return false, false
+	}
+	d.matchedResponses++
+	d.status = e.Response.Status
+	d.fromDiskCache = e.Response.FromDiskCache
+	d.fromServiceWorker = e.Response.FromServiceWorker
+	d.hasContentRange = rodImageHasContentRange(e.Response.Headers)
+	return validateMyreadingImageResponse(d.status, d.hasContentRange) == nil, true
+}
+
+func (d rodImageNetworkDiagnostic) String() string {
+	return fmt.Sprintf("matchedRequests=%d matchedResponses=%d status=%d contentRange=%t diskCache=%t serviceWorker=%t unpairedURLResponses=%d unpairedStatus=%d loadingFailed=%t",
+		d.matchedRequests, d.matchedResponses, d.status, d.hasContentRange, d.fromDiskCache, d.fromServiceWorker, d.unpairedURLResponses, d.unpairedStatus, d.loadingFailed)
+}
+
+// CDP can start multiple requests for the same image (notably when the DOM
+// image is briefly reset). Never combine a response, data or terminal event
+// from different requests; CDP reuses the ID across redirect hops.
+type rodImageTransfer struct {
+	id                     proto.NetworkRequestID
+	full, finished, failed bool
+	bytes                  int64
+}
+
+func (s *rodImageTransfer) request(target string, e *proto.NetworkRequestWillBeSent) bool {
+	if e.Request == nil || e.RequestID == "" {
+		return false
+	}
+	if e.Request.URL == target || (s.id == e.RequestID && e.RedirectResponse != nil) {
+		*s = rodImageTransfer{id: e.RequestID}
+		return true
+	}
+	return false
+}
+
+func (s rodImageTransfer) active(id proto.NetworkRequestID) bool {
+	return s.id != "" && s.id == id && !s.finished && !s.failed
+}
+
+func (s rodImageTransfer) complete() bool {
+	return s.full && s.finished && !s.failed && s.bytes > 0
+}
+
+func (b *rodMyreadingBrowser) Resource(ctx context.Context, rawURL string, transferred func(int64)) (body []byte, contentType string, resultErr error) {
 	if b.page == nil {
 		return nil, "", errBrowserClosed
 	}
 	p := b.page.Context(ctx).Timeout(180 * time.Second)
-	// Page.getResourceContent only works while Chromium still retains the body.
-	// Reload this exact IMG request immediately before reading it, just like the
-	// original incremental reader-page/network-cache downloader.
-	_ = proto.NetworkSetCacheDisabled{CacheDisabled: true}.Call(p)
-	var requestID proto.NetworkRequestID
-	var resourceBytes atomic.Int64
-	var resourceComplete atomic.Bool
-	var fullResponse atomic.Bool
+	defer p.CancelTimeout()
+	start := time.Now()
+	adblockStart := b.adblockHits.Load()
+	fetchTrace := &rodImageFetchTrace{target: rawURL, start: start}
+	b.imageFetchMu.Lock()
+	b.imageFetch = fetchTrace
+	b.imageFetchMu.Unlock()
+	// Enable on the live page context. Letting a canceled EachEvent context
+	// restore the domain can leave Rod's cached state out of sync with Chromium.
+	totalBuffer, resourceBuffer := maxMyreadingImageBytes+(16<<20), maxMyreadingImageBytes
+	networkEnableErr := (proto.NetworkEnable{
+		MaxTotalBufferSize:    &totalBuffer,
+		MaxResourceBufferSize: &resourceBuffer,
+	}).Call(p)
+	cacheDisableErr := proto.NetworkSetCacheDisabled{CacheDisabled: true}.Call(p)
+	diagnostic := rodImageNetworkDiagnostic{start: start}
+	var loadedInPage bool
+	var pageResult string
+	stage, waitResult := "eval", "not-started"
+	var state rodImageTransfer // Event goroutine owns writes.
+	var latest atomic.Pointer[rodImageTransfer]
+	changed := make(chan struct{}, 1)
+	publishState := func() {
+		snapshot := state
+		latest.Store(&snapshot)
+		select {
+		case changed <- struct{}{}:
+		default:
+		}
+	}
+	readState := func() rodImageTransfer {
+		if s := latest.Load(); s != nil {
+			return *s
+		}
+		return rodImageTransfer{}
+	}
 	eventsDone := make(chan struct{})
 	eventPage, stopEvents := p.WithCancel()
 	waitEvents := eventPage.EachEvent(
 		func(e *proto.NetworkRequestWillBeSent) {
+			diagnostic.observeRequest(rawURL, e)
 			if e.Request != nil && e.Request.URL == rawURL {
-				requestID = e.RequestID
+				diagnostic.matchedRequests++
+			}
+			if state.request(rawURL, e) {
+				publishState()
 			}
 		},
 		func(e *proto.NetworkResponseReceived) {
-			if requestID == "" || e.RequestID != requestID || e.Response == nil {
-				return
+			diagnostic.traceResponse(rawURL, e)
+			if accepted, matched := diagnostic.observeResponse(state.id, rawURL, e); matched && state.active(e.RequestID) {
+				state.full = accepted
+				publishState()
 			}
-			hasRange := false
-			for key := range e.Response.Headers {
-				if strings.EqualFold(key, "Content-Range") {
-					hasRange = true
-					break
-				}
+		},
+		diagnostic.observeExtra,
+		func(e *proto.NetworkRequestServedFromCache) {
+			if diagnostic.ids[e.RequestID] {
+				diagnostic.record("served-from-cache", e.RequestID, "")
 			}
-			fullResponse.Store(validateMyreadingImageResponse(e.Response.Status, hasRange) == nil)
 		},
 		func(e *proto.NetworkDataReceived) {
-			if requestID != "" && e.RequestID == requestID {
-				resourceBytes.Add(int64(e.DataLength))
-			}
-			if requestID != "" && e.RequestID == requestID && e.EncodedDataLength > 0 && transferred != nil {
-				transferred(int64(e.EncodedDataLength))
+			if state.active(e.RequestID) {
+				state.bytes += int64(e.DataLength)
+				if e.EncodedDataLength > 0 && transferred != nil {
+					transferred(int64(e.EncodedDataLength))
+				}
 			}
 		},
-		func(e *proto.NetworkLoadingFinished) bool {
-			if requestID == "" || e.RequestID != requestID {
-				return false
+		func(e *proto.NetworkLoadingFinished) {
+			if diagnostic.ids[e.RequestID] {
+				diagnostic.record("loading-finished", e.RequestID, "encodedBytes=%.0f cdpTime=%.6f", e.EncodedDataLength, e.Timestamp)
 			}
-			resourceComplete.Store(true)
-			return true
+			if state.active(e.RequestID) {
+				state.finished = true
+				publishState()
+			}
 		},
-		func(e *proto.NetworkLoadingFailed) bool {
-			return requestID != "" && e.RequestID == requestID
+		func(e *proto.NetworkLoadingFailed) {
+			diagnostic.observeFailure(e)
+			if state.active(e.RequestID) {
+				diagnostic.loadingFailed = true
+				state.failed = true
+				publishState()
+			}
 		},
 	)
 	go func() {
@@ -449,8 +703,26 @@ func (b *rodMyreadingBrowser) Resource(ctx context.Context, rawURL string, trans
 	defer func() {
 		stopEvents()
 		<-eventsDone
+		b.imageFetchMu.Lock()
+		if b.imageFetch == fetchTrace {
+			b.imageFetch = nil
+		}
+		b.imageFetchMu.Unlock()
+		if resultErr != nil {
+			port := 0
+			if b.process != nil {
+				port = b.process.port
+			}
+			log.Printf("myreading Rod image diagnostic port=%d pageLoaded=%t cacheDisableOK=%t loadingFinished=%t decodedBytes=%d %s",
+				port, loadedInPage, cacheDisableErr == nil, state.finished, state.bytes, diagnostic)
+			log.Printf("myreading Rod image detail port=%d stage=%s wait=%s elapsedMs=%d selectedRequest=%q networkEnableErrorType=%T cacheErrorType=%T resultErrorType=%T contextCanceled=%t adblockPageHitsDelta=%d dom={%s} omitted=%d timeline=%q",
+				port, stage, waitResult, time.Since(start).Milliseconds(), state.id, networkEnableErr, cacheDisableErr, resultErr,
+				ctx.Err() != nil, b.adblockHits.Load()-adblockStart, pageResult, diagnostic.omitted, diagnostic.trace)
+			log.Printf("myreading Rod image interception port=%d fetchOmitted=%d fetchTimeline=%q", port, fetchTrace.omitted, fetchTrace.events)
+		}
 	}()
 	loaded, err := p.Eval(`async (url) => {
+		const started = performance.now();
 		const absolute = value => { try { return value ? new URL(value, document.baseURI).href : ''; } catch (_) { return ''; } };
 		const attrs = el => ['data-src','data-lazy-src','data-original','src'].map(name => absolute(el.getAttribute(name)));
 		let image = Array.from(document.images).find(el => absolute(el.currentSrc) === url || attrs(el).includes(url));
@@ -470,15 +742,25 @@ func (b *rodMyreadingBrowser) Resource(ctx context.Context, rawURL string, trans
 		image.src = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==';
 		await new Promise(resolve => setTimeout(resolve, 30));
 		const result = await new Promise(resolve => {
-			const timer = setTimeout(() => resolve({ok:false, error:'reader image load timeout'}), 30000);
+			const timer = setTimeout(() => resolve({ok:false, event:'timeout', error:'reader image load timeout'}), 30000);
 			image.onload = () => {
 				if (image.currentSrc !== url) return;
 				const ok = image.naturalWidth > 0 && image.naturalHeight > 0;
 				clearTimeout(timer);
-				resolve({ok, error:ok?'':'empty reader image'});
+				resolve({ok, event:'load', error:ok?'':'empty reader image'});
 			};
-			image.onerror = () => { clearTimeout(timer); resolve({ok:false, error:'reader image load failed'}); };
+			image.onerror = () => { clearTimeout(timer); resolve({ok:false, event:'error', error:'reader image load failed'}); };
 			image.src = url;
+		});
+		const resource = performance.getEntriesByName(url, 'resource').pop();
+		Object.assign(result, {
+			temporary, width:image.naturalWidth, height:image.naturalHeight, complete:image.complete,
+			currentMatches:image.currentSrc === url, elapsedMs:Math.round(performance.now() - started),
+			resourceSeen:!!resource, resourceStartedDuringEval:!!resource && resource.startTime >= started,
+			resourceDurationMs:resource ? Math.round(resource.duration) : 0,
+			resourceStatus:resource ? (resource.responseStatus || 0) : 0,
+			resourceTransferBytes:resource ? resource.transferSize : 0,
+			resourceDecodedBytes:resource ? resource.decodedBodySize : 0
 		});
 		if (temporary) image.remove();
 		return result;
@@ -486,34 +768,80 @@ func (b *rodMyreadingBrowser) Resource(ctx context.Context, rawURL string, trans
 	if err != nil {
 		return nil, "", err
 	}
-	select {
-	case <-eventsDone:
-	case <-ctx.Done():
-		return nil, "", ctx.Err()
-	case <-time.After(2 * time.Second):
+	loadedInPage = loaded != nil && loaded.Value.Get("ok").Bool()
+	if loaded != nil {
+		v := loaded.Value
+		pageResult = fmt.Sprintf("event=%q temporary=%t width=%d height=%d complete=%t currentMatches=%t elapsedMs=%d resourceSeen=%t resourceStartedDuringEval=%t resourceDurationMs=%d resourceStatus=%d resourceTransferBytes=%d resourceDecodedBytes=%d",
+			v.Get("event").Str(), v.Get("temporary").Bool(), v.Get("width").Int(), v.Get("height").Int(),
+			v.Get("complete").Bool(), v.Get("currentMatches").Bool(), v.Get("elapsedMs").Int(), v.Get("resourceSeen").Bool(),
+			v.Get("resourceStartedDuringEval").Bool(), v.Get("resourceDurationMs").Int(), v.Get("resourceStatus").Int(),
+			v.Get("resourceTransferBytes").Int(), v.Get("resourceDecodedBytes").Int())
 	}
-	if loaded == nil || !loaded.Value.Get("ok").Bool() {
+	stage = "dom-load"
+	if !loadedInPage {
 		message := "reader image load failed"
 		if loaded != nil {
 			message = loaded.Value.Get("error").Str()
 		}
 		return nil, "", fmt.Errorf("%s", message)
 	}
-	if !fullResponse.Load() {
+	stage = "event-wait"
+	timer := time.NewTimer(2 * time.Second)
+	defer timer.Stop()
+	var selected rodImageTransfer
+wait:
+	for {
+		selected = readState()
+		if selected.complete() {
+			waitResult = "complete"
+			break
+		}
+		select {
+		case <-changed:
+		case <-eventsDone:
+			waitResult = "listener-ended"
+			selected = readState()
+			break wait
+		case <-p.GetContext().Done():
+			waitResult = "context-done"
+			return nil, "", p.GetContext().Err()
+		case <-timer.C:
+			waitResult = "timeout"
+			selected = readState()
+			break wait
+		}
+	}
+	stage = "response-check"
+	if !selected.full {
 		return nil, "", fmt.Errorf("browser did not report a full image response")
 	}
-	if !resourceComplete.Load() || resourceBytes.Load() <= 0 {
+	stage = "completion-check"
+	if !selected.complete() {
 		return nil, "", fmt.Errorf("browser did not report a complete image size")
 	}
-	if resourceBytes.Load() > maxMyreadingImageBytes {
+	if selected.bytes > maxMyreadingImageBytes {
 		return nil, "", fmt.Errorf("browser image exceeds size limit")
 	}
-	payload, err := p.GetResource(rawURL)
+	stage = "get-resource"
+	resource, err := (proto.NetworkGetResponseBody{RequestID: selected.id}).Call(p)
 	if err != nil {
 		return nil, "", err
 	}
-	if len(payload) > maxMyreadingImageBytes {
-		return nil, "", fmt.Errorf("browser image exceeds size limit")
+	stage = "payload-size"
+	var payload []byte
+	if resource.Base64Encoded {
+		if base64.StdEncoding.DecodedLen(len(resource.Body)) > maxMyreadingImageBytes+2 {
+			return nil, "", fmt.Errorf("browser image exceeds size limit")
+		}
+		payload, err = base64.StdEncoding.DecodeString(resource.Body)
+		if err != nil {
+			return nil, "", err
+		}
+	} else if len(resource.Body) <= maxMyreadingImageBytes {
+		payload = []byte(resource.Body)
+	}
+	if int64(len(payload)) != selected.bytes {
+		return nil, "", fmt.Errorf("browser image body size differs from completed request")
 	}
 	return payload, "", nil
 }
