@@ -2007,7 +2007,6 @@ func defaultBrowserUserDataSource(browserPath string) string {
 	if localAppData == "" {
 		return ""
 	}
-
 	browserText := strings.ToLower(strings.TrimSpace(browserPath))
 	browserName := strings.ToLower(filepath.Base(strings.TrimSpace(browserPath)))
 
@@ -2041,6 +2040,9 @@ func verifiedBrowserProfileDir(worker string) string {
 type browserProfileReadyMarker struct {
 	Source          string `json:"source"`
 	SourceFreshness int64  `json:"sourceFreshness"`
+	BrowserMajor    uint32 `json:"browserMajor,omitempty"`
+	VerifiedAt      int64  `json:"verifiedAt,omitempty"`
+	Generation      uint64 `json:"generation,omitempty"`
 }
 
 func browserProfileSourceExists(path string) bool {
@@ -2160,7 +2162,7 @@ func cloneBrowserProfileTree(src, dst string) error {
 	if src == "" {
 		return nil
 	}
-	info, err := os.Stat(src)
+	info, err := os.Lstat(src)
 	if err != nil {
 		return fmt.Errorf("read browser profile source %q: %w", src, err)
 	}
@@ -2194,6 +2196,10 @@ func cloneBrowserProfileTree(src, dst string) error {
 			if err := os.MkdirAll(target, info.Mode().Perm()); err != nil {
 				return err
 			}
+			return nil
+		}
+		if !info.Mode().IsRegular() {
+			// Do not follow links out of a user-data directory while cloning it.
 			return nil
 		}
 		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
@@ -2250,6 +2256,10 @@ func cloneBrowserProfileTreeAtomic(src, dst string) error {
 }
 
 func replaceBrowserProfileTree(src, dst string, rename func(string, string) error) error {
+	return replaceBrowserProfileTreeWithMarker(src, dst, rename, browserProfileReadyMarker{})
+}
+
+func replaceBrowserProfileTreeWithMarker(src, dst string, rename func(string, string) error, marker browserProfileReadyMarker) error {
 	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 		return err
 	}
@@ -2273,14 +2283,13 @@ func replaceBrowserProfileTree(src, dst string, rename func(string, string) erro
 	if err := cloneBrowserProfileTree(src, staging); err != nil {
 		return err
 	}
-	marker, err := json.Marshal(browserProfileReadyMarker{
-		Source:          filepath.Clean(src),
-		SourceFreshness: browserProfileFreshness(src).UnixNano(),
-	})
+	marker.Source = filepath.Clean(src)
+	marker.SourceFreshness = browserProfileFreshness(src).UnixNano()
+	rawMarker, err := json.Marshal(marker)
 	if err != nil {
 		return err
 	}
-	if err := os.WriteFile(filepath.Join(staging, ".profile-ready"), append(marker, '\n'), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(staging, ".profile-ready"), append(rawMarker, '\n'), 0o644); err != nil {
 		return err
 	}
 	keep, err = swapChromiumDir(dst, staging, backup, rename)
@@ -2293,6 +2302,10 @@ func replaceBrowserProfileTree(src, dst string, rename func(string, string) erro
 func ensureTaskBrowserProfile(taskID int, worker, purpose, browserPath, sourceOverride string, force bool) (string, error) {
 	browserProfileOperationMu.Lock()
 	defer browserProfileOperationMu.Unlock()
+	return ensureTaskBrowserProfileLocked(taskID, worker, purpose, browserPath, sourceOverride, force, false)
+}
+
+func ensureTaskBrowserProfileLocked(taskID int, worker, purpose, browserPath, sourceOverride string, force, resolvedSource bool) (string, error) {
 	worker = sanitizePathSegment(worker)
 	purpose = sanitizePathSegment(purpose)
 	if purpose == "" {
@@ -2303,7 +2316,7 @@ func ensureTaskBrowserProfile(taskID int, worker, purpose, browserPath, sourceOv
 		return "", err
 	}
 	source := strings.TrimSpace(sourceOverride)
-	if source == "" && purpose == "content" {
+	if source == "" && !resolvedSource && purpose == "content" {
 		var err error
 		source, err = browserProfileSeedSource(worker, browserPath)
 		if err != nil {
@@ -2315,14 +2328,14 @@ func ensureTaskBrowserProfile(taskID int, worker, purpose, browserPath, sourceOv
 		if err != nil {
 			return "", err
 		}
-		if marker != nil && (source == "" || marker.matches(source)) {
+		if marker != nil && ((!resolvedSource && source == "") || marker.matches(source)) {
 			if err := discardBrowserSessionRestore(dest); err != nil {
 				return "", fmt.Errorf("discard browser session restore: %w", err)
 			}
 			return dest, nil
 		}
 	}
-	if source == "" && purpose != "content" {
+	if source == "" && !resolvedSource && purpose != "content" {
 		if candidate := defaultBrowserUserDataSource(browserPath); browserProfileSourceExists(candidate) {
 			source = candidate
 		}

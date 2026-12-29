@@ -1,14 +1,12 @@
 ﻿param(
   [Parameter(Mandatory = $true)][ValidatePattern('^\d{14}$')][string]$Version,
-  [string]$ChromiumSource = $env:COMIC_CHROMIUM_SOURCE,
   [string]$PlaywrightDriver = "$env:LOCALAPPDATA\ms-playwright-go\1.61.1",
   [string]$ExecutablePath,
-  [switch]$WithoutBrowser
+  [switch]$WithoutBrowser # Accepted for compatibility; all output is browser-free.
 )
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 $source = Join-Path $root 'src'
-if (!$ChromiumSource) { $ChromiumSource = Join-Path $root 'runtime\chromium' }
 $exe = if ($ExecutablePath) { (Resolve-Path -LiteralPath $ExecutablePath).Path } else { Join-Path $root 'bin\ComicPC.exe' }
 if (!(Test-Path -LiteralPath $exe -PathType Leaf)) { throw "Missing executable: $exe" }
 $receiptPath = $exe + '.build.json'
@@ -17,7 +15,6 @@ $receipt = [IO.File]::ReadAllText($receiptPath) | ConvertFrom-Json
 if ($receipt.version -cne $Version -or $receipt.sha256 -ne (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash) {
   throw 'Build receipt, requested version, or executable checksum mismatch; rebuild before packaging'
 }
-if (!$WithoutBrowser -and !(Test-Path -LiteralPath (Join-Path $ChromiumSource 'chrome.exe') -PathType Leaf)) { throw "Missing Chromium: $ChromiumSource" }
 if (!(Test-Path -LiteralPath (Join-Path $PlaywrightDriver 'node.exe') -PathType Leaf) -or
     !(Test-Path -LiteralPath (Join-Path $PlaywrightDriver 'package\cli.js') -PathType Leaf)) {
   throw "Missing Playwright driver: $PlaywrightDriver"
@@ -27,7 +24,7 @@ $assets = Join-Path $source 'assets'
 if (!(Test-Path -LiteralPath $config -PathType Leaf)) { throw "Missing config.json: $config" }
 if (!(Test-Path -LiteralPath $assets -PathType Container)) { throw "Missing assets: $assets" }
 $distRoot = Join-Path $root 'dist'
-$bundleName = if ($WithoutBrowser) { "Comic_PC_Portable_NoBrowser_$Version" } else { "Comic_PC_Portable_$Version" }
+$bundleName = "Comic_PC_Portable_NoBrowser_$Version"
 $finalBundle = Join-Path $distRoot $bundleName
 $finalZip = $finalBundle + '.zip'
 if (Test-Path -LiteralPath $finalBundle) { throw "Bundle already exists: $finalBundle" }
@@ -50,13 +47,6 @@ if ((Get-FileHash -LiteralPath (Join-Path $bundle 'Comic_PC.exe') -Algorithm SHA
 }
 Copy-Item -LiteralPath $config -Destination $bundle
 Copy-Item -LiteralPath $assets -Destination $bundle -Recurse
-if (!$WithoutBrowser) {
-  $portableChromium = Join-Path $bundle 'runtime\chromium'
-  Copy-Item -LiteralPath $ChromiumSource -Destination $portableChromium -Recurse
-  if (!(Test-Path -LiteralPath (Join-Path $portableChromium 'chrome.exe') -PathType Leaf)) {
-    throw 'Packaged Chromium is missing runtime\chromium\chrome.exe'
-  }
-}
 $portableDriver = Join-Path $bundle 'runtime\playwright\driver'
 New-Item -ItemType Directory -Force -Path (Split-Path -Parent $portableDriver) | Out-Null
 Copy-Item -LiteralPath $PlaywrightDriver -Destination $portableDriver -Recurse
@@ -64,21 +54,11 @@ if (!(Test-Path -LiteralPath (Join-Path $portableDriver 'node.exe') -PathType Le
     !(Test-Path -LiteralPath (Join-Path $portableDriver 'package\cli.js') -PathType Leaf)) {
   throw 'Packaged Playwright driver is incomplete'
 }
-if ($WithoutBrowser) {
-  $unexpectedBrowser = Get-ChildItem -LiteralPath $bundle -Recurse -File -Force |
-      Where-Object { $_.Name -match '^(chrome|chromium|msedge|brave|headless_shell|chrome-headless-shell|firefox|MiniBrowser)\.exe$' } |
-      Select-Object -First 1
-  if ($unexpectedBrowser) { throw "Unexpected browser executable in the browser-free package: $($unexpectedBrowser.FullName)" }
-}
+$unexpectedBrowser = Get-ChildItem -LiteralPath $bundle -Recurse -File -Force |
+    Where-Object { $_.Name -match '^(chrome|chromium|msedge|brave|headless_shell|chrome-headless-shell|firefox|MiniBrowser)\.exe$' } |
+    Select-Object -First 1
+if ($unexpectedBrowser) { throw "Unexpected browser executable in the browser-free package: $($unexpectedBrowser.FullName)" }
 Set-Content -LiteralPath (Join-Path $bundle 'workers\.keep') -Value 'Portable-root marker; Go myreading workers are built into Comic_PC.exe.' -Encoding UTF8
-$browserRequirements = '不要求安装 Go、Node.js、Python、Playwright、Chrome 或 Edge。'
-$browserComponent = '- 浏览器：runtime\chromium\chrome.exe'
-$browserBehavior = '程序最高优先级使用本目录内的 Chromium。'
-if ($WithoutBrowser) {
-  $browserRequirements = '不包含浏览器。计算机需安装兼容的 Edge、Chrome 或 Chromium，也可在顶部「浏览器」选择已有的浏览器。无需安装 Go、Node.js 或 Python。'
-  $browserComponent = '- 浏览器：不随包分发'
-  $browserBehavior = '未手动选择浏览器时，程序会尝试检测已有的兼容浏览器。'
-}
 $portableReadme = @"
 Comic PC 便携版 $Version
 
@@ -86,16 +66,16 @@ Comic PC 便携版 $Version
 解压完整目录后直接运行 Comic_PC.exe。
 
 【环境】
-$browserRequirements
+不包含浏览器。计算机需安装兼容的 Edge、Chrome 或 Chromium，也可在顶部「浏览器」选择已有的浏览器。无需安装 Go、Node.js 或 Python。
 
 【内置组件】
-$browserComponent
+- 浏览器：不随包分发
 - Playwright 驱动和 Node.js：runtime\playwright\driver
 - 下载线路：Rod（默认）和 Playwright-Go
 - 配置：config.json，可将 engine 设置为 rod 或 playwright
 
 【运行行为】
-${browserBehavior}普通任务启动时浏览器保持隐藏；检测到验证时才显示窗口，验证完成后重新隐藏并继续下载。
+未手动选择浏览器时，程序会尝试检测已有的兼容浏览器。普通任务启动时浏览器保持隐藏；检测到验证时才显示窗口，验证完成后重新隐藏并继续下载。
 下载结果默认写入 download，日志、状态、profile 和缩略图保留在本目录内。
 
 【完整性】

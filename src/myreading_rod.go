@@ -191,6 +191,9 @@ func startManualChromium(bin, profile string, headless bool, proxy string) (*man
 		"--no-default-browser-check",
 		"--disable-session-crashed-bubble",
 	}
+	if folder := chromiumActiveProfileFolder(profile); folder != "" {
+		args = append(args, "--profile-directory="+folder)
+	}
 	if headless {
 		args = append(args, "--headless=new")
 	} else {

@@ -103,24 +103,24 @@ yyyyMMddHHmmss
 便携包包括：
 
 - `Comic_PC.exe`
-- Chromium 完整运行文件
+- 不包含浏览器；使用系统或手动选择的 Chromium 系浏览器
 - Playwright 驱动及 Node.js
 - Rod 和 Playwright 所需资源
 - 字体、配置及可写运行目录
 - SHA256 文件清单
 
-在[最新发布页](https://github.com/STC214/Comic_DMGO/releases/latest)下载 `Comic_PC_Portable_<版本>.zip`，同页提供 `SHA256SUMS.txt`。独立 EXE 只用于已有完整运行时的便携目录，不替代完整 ZIP。
+在[最新发布页](https://github.com/STC214/Comic_DMGO/releases/latest)下载 `Comic_PC_Portable_NoBrowser_<版本>.zip`。独立 EXE 只用于已有完整运行时的便携目录，不替代完整 ZIP。
 
-解压后直接运行 `Comic_PC.exe`，不要求目标机器预装 Go、Node.js、Python、Playwright 或浏览器。
+解压后运行 `Comic_PC.exe`。目标机器需要兼容的 Edge、Chrome、Chromium 或 Brave，也可在顶部「浏览器」选择现有浏览器；无需预装 Go、Node.js、Python 或 Playwright。
 
 重新制作便携包：
 
 ```powershell
 .\scripts\build.ps1
-.\scripts\package-portable.ps1 -Version <上一步输出的14位版本号> -ChromiumSource <Chromium目录>
+.\scripts\package-portable.ps1 -Version <上一步输出的14位版本号>
 ```
 
-便携打包会核对同一次构建生成的版本和 EXE 校验值。省略 -ChromiumSource 时，优先使用 COMIC_CHROMIUM_SOURCE，否则使用项目下的 runtime/chromium。
+正式发布和部署仅使用无浏览器包。打包会核对同一次构建生成的版本和 EXE 校验值，即使开发机的 `runtime\chromium` 存在也不会打入发布包。用 `scripts/deploy-portable.ps1` 更新已安装的同结构目录，先预检，再带 `-Apply` 执行；它不覆盖任务、配置和外置浏览器设置。
 
 下载续传只会复用同一任务及同一页来源的已验证文件。旧版按标题命名的下载目录不会被自动搬迁或覆盖。若启动时任务记录读取失败，程序会保留原文件，并暂停本次运行的自动保存。
 

@@ -373,15 +373,28 @@ func (m *Manager) runGoMyreadingTask(id int, task Task, adapter siteAdapter) {
 		m.setState(id, TaskError, .03, "chromium executable not configured")
 		return
 	}
-	// Match the established desktop flow: seed every task profile from the real
-	// Chromium user data (or the verified fallback) instead of starting empty.
-	profile, profileErr := ensureTaskBrowserProfile(id, adapter.name, cfg.Engine, browserPath, "", false)
+	profilePlan := newAdaptiveBrowserProfile(adapter.name, cfg.Engine, browserPath, cfg.Proxy, inspectChromiumProfileIdentity(browserPath))
+	profile, profileErr := profilePlan.prepare(id, adapter.name, cfg.Engine)
 	if profileErr != nil {
 		m.setState(id, TaskError, .03, "profile: "+profileErr.Error())
 		return
 	}
+	var verifiedAt time.Time
+	profilePublished := false
+	publishProfile := func(completed bool) {
+		if profilePublished || (!completed && verifiedAt.IsZero()) {
+			return
+		}
+		profilePublished = true
+		if releaseErr := quiesceBrowserProfile(profile); releaseErr != nil {
+			log.Printf("myreading profile release warning id=%d err=%v", id, releaseErr)
+		} else if updateErr := profilePlan.publish(profile, verifiedAt, completed); updateErr != nil {
+			log.Printf("myreading profile baseline warning id=%d verified=%t err=%v", id, !verifiedAt.IsZero(), updateErr)
+		}
+	}
 	defer func() {
 		control.Close()
+		publishProfile(false)
 		if cleanupErr := cleanupTaskBrowserProfiles(id, adapter.name); cleanupErr != nil {
 			log.Printf("myreading deferred task resource cleanup warning id=%d err=%v", id, cleanupErr)
 		}
@@ -420,7 +433,6 @@ func (m *Manager) runGoMyreadingTask(id int, task Task, adapter siteAdapter) {
 	if isMyreadingChallengeTitle(title) {
 		title = ""
 	}
-	verificationCompleted := false
 	for pageNo := 1; current != "" && pageNo <= cfg.MaxPages; pageNo++ {
 		if m.isStopped(id) {
 			return
@@ -437,7 +449,9 @@ func (m *Manager) runGoMyreadingTask(id int, task Task, adapter siteAdapter) {
 			return
 		}
 		snap.Verification = snap.Verification || isMyreadingVerificationSnapshot(snap)
+		confirmedThisPage := false
 		if snap.Verification {
+			verifiedAt = time.Time{} // A later challenge invalidates an earlier claim.
 			pauseMyreadingAdblock(browser, true)
 			if browserHeadless {
 				control.ReleaseBrowser()
@@ -499,7 +513,6 @@ func (m *Manager) runGoMyreadingTask(id int, task Task, adapter siteAdapter) {
 			if hideErr := browser.SetVisible(false); hideErr != nil {
 				log.Printf("myreading verified browser hide warning id=%d err=%v", id, hideErr)
 			}
-			verificationCompleted = true
 			snap, snapErr = snapshot(browser, current)
 			if snapErr != nil {
 				m.setState(id, TaskError, .12, "reader after verification: "+snapErr.Error())
@@ -510,12 +523,16 @@ func (m *Manager) runGoMyreadingTask(id int, task Task, adapter siteAdapter) {
 				m.setState(id, TaskError, .12, "verification reappeared after confirmation; retry the task")
 				return
 			}
+			confirmedThisPage = true
 		}
 		// Verification can redirect temporarily. Check the final reader URL
 		// after it has finished, before accepting any title or images.
 		if !sameComicPage(task.URL, snap.URL) || !sameComicPage(current, snap.URL) {
 			m.setState(id, TaskError, .15, fmt.Sprintf("reader page %d left the requested comic; download incomplete", pageNo))
 			return
+		}
+		if confirmedThisPage {
+			verifiedAt = time.Now()
 		}
 		resolvedKey := canonicalTaskURL(snap.URL)
 		if resolvedKey != key && seenPages[resolvedKey] {
@@ -661,11 +678,7 @@ func (m *Manager) runGoMyreadingTask(id int, task Task, adapter siteAdapter) {
 		return
 	}
 	control.ReleaseBrowser()
-	if releaseErr := quiesceBrowserProfile(profile); releaseErr != nil {
-		log.Printf("myreading profile release warning id=%d err=%v", id, releaseErr)
-	} else if _, updateErr := updateVerifiedBrowserProfile(adapter.name, profile); updateErr != nil {
-		log.Printf("myreading profile baseline warning id=%d verified=%v err=%v", id, verificationCompleted, updateErr)
-	}
+	publishProfile(true)
 	result := map[string]any{"ok": true, "worker": "go-" + cfg.Engine, "title": title, "display_title": title,
 		"output_dir": out, "expected_pages": len(images), "downloaded_pages": downloaded, "bytes": totalBytes}
 	adapter.handleResult(m, id, task, result, out, averageSpeed)
